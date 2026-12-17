@@ -137,6 +137,22 @@ function requireOwner(req, res, next) {
   next();
 }
 
+app.get('/', (req, res) => {
+  res.status(200).json({
+    ok: true,
+    name: 'CAHS COIN',
+    service: 'CAHS COIN API',
+    status: 'online',
+    message: 'Backend operacional.',
+    endpoints: {
+      health: '/api/health',
+      register: '/api/auth/register',
+      login: '/api/auth/login',
+      profile: '/api/auth/me'
+    }
+  });
+});
+
 app.get('/api/health', async (req, res) => {
   try {
     await pool.query('SELECT 1');

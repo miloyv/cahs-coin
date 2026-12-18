@@ -307,7 +307,7 @@ async function getRates(db = pool) {
 
 app.get('/api/player/dashboard', requireAuth, async (req, res) => {
   try {
-    if (req.user.role !== 'player')
+    if (!['player', 'owner'].includes(req.user.role))
       return res.status(403).json({ error: 'Área reservada aos jogadores.' });
 
     const [userResult, withdrawals, ranking, rates] = await Promise.all([
@@ -326,7 +326,7 @@ app.get('/api/player/dashboard', requireAuth, async (req, res) => {
       ),
       pool.query(
         `SELECT username, balance_usd, level
-         FROM cahs_users WHERE role = 'player'
+         FROM cahs_users WHERE role IN ('player', 'owner')
          ORDER BY balance_usd DESC LIMIT 20`
       ),
       getRates()
@@ -346,7 +346,7 @@ app.get('/api/player/dashboard', requireAuth, async (req, res) => {
 });
 
 app.post('/api/games/play', requireAuth, async (req, res) => {
-  if (req.user.role !== 'player')
+  if (!['player', 'owner'].includes(req.user.role))
     return res.status(403).json({ error: 'Apenas jogadores podem jogar.' });
 
   const game = Number(req.body.gameType);
@@ -401,7 +401,7 @@ app.post('/api/games/play', requireAuth, async (req, res) => {
 });
 
 app.post('/api/withdrawals', requireAuth, async (req, res) => {
-  if (req.user.role !== 'player')
+  if (!['player', 'owner'].includes(req.user.role))
     return res.status(403).json({ error: 'Apenas jogadores podem levantar.' });
 
   const amount = Number(req.body.amount);
@@ -466,7 +466,7 @@ app.post('/api/withdrawals', requireAuth, async (req, res) => {
 
 app.get('/api/owner/dashboard', requireAuth, requireOwner, async (req, res) => {
   try {
-    const [overview, users, withdrawals, ranking, rates] = await Promise.all([
+    const [overview, users, withdrawals, ranking, self, rates] = await Promise.all([
       pool.query(`
         SELECT
           (SELECT COUNT(*) FROM cahs_users WHERE role = 'player') AS players,
@@ -489,9 +489,13 @@ app.get('/api/owner/dashboard', requireAuth, requireOwner, async (req, res) => {
       `),
       pool.query(`
         SELECT username, balance_usd, level
-        FROM cahs_users WHERE role = 'player'
+        FROM cahs_users WHERE role IN ('player', 'owner')
         ORDER BY balance_usd DESC LIMIT 20
       `),
+      pool.query(`
+        SELECT id, username, balance_usd, xp, level, invite_code, invites_count
+        FROM cahs_users WHERE id = $1
+      `, [req.user.id]),
       getRates()
     ]);
 
@@ -501,6 +505,7 @@ app.get('/api/owner/dashboard', requireAuth, requireOwner, async (req, res) => {
       users: users.rows,
       withdrawals: withdrawals.rows,
       ranking: ranking.rows,
+      self: self.rows[0],
       rates
     });
   } catch (error) {

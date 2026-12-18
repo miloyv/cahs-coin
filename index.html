@@ -419,6 +419,7 @@
 
   <!-- ================= ÁREA DO JOGADOR ================= -->
   <div id="playerView" class="content hidden">
+    <button id="btnBackToOwner" class="btn btn-outline btn-full" style="display:none;margin-bottom:12px;" onclick="showOwnerArea()">👑 Voltar ao Painel Admin</button>
     <!-- Banner Saldo -->
     <div class="wallet-banner">
       <div style="display:flex; justify-content:space-between; align-items:flex-start;">
@@ -606,6 +607,14 @@
   </div>
 
   <div id="ownerView" class="content hidden">
+    <button class="btn btn-outline btn-full" style="margin-bottom:12px;" onclick="showPlayerArea()">🎮 Abrir Área de Jogador</button>
+    <div class="card">
+      <div class="card-title">👤 A Minha Conta — Saldo Pessoal</div>
+      <div class="stat-val" id="ownerPersonalBalance">$0.00 USD</div>
+      <div style="font-size:12px;color:var(--muted);margin-top:5px;">
+        Nível <span id="ownerPersonalLevel">1</span> · XP <span id="ownerPersonalXP">0</span> / 50
+      </div>
+    </div>
     <div class="stats-row">
       <div class="stat-box">
         <div class="stat-val" id="admTotalPlayers">0</div>
@@ -1228,6 +1237,13 @@
       }));
       saveDB(db);
 
+      if (data.self) {
+        document.getElementById('ownerPersonalBalance').textContent =
+          '$' + formatMoney(Number(data.self.balance_usd)) + ' USD';
+        document.getElementById('ownerPersonalLevel').textContent = data.self.level;
+        document.getElementById('ownerPersonalXP').textContent = data.self.xp;
+      }
+
       document.getElementById('admTotalPlayers').textContent = data.overview.players;
       document.getElementById('admPendingCount').textContent = data.overview.pending_withdrawals;
       document.getElementById('admTotalBalance').textContent = '$' + formatMoney(Number(data.overview.total_balance));
@@ -1263,8 +1279,33 @@
     }
   }
 
+  async function showPlayerArea() {
+    const db = loadDB();
+    if (!db.isOwner || !db.currentUserId) return;
+    document.getElementById('btnBackToOwner').style.display = 'block';
+    document.getElementById('ownerView').classList.add('hidden');
+    document.getElementById('playerView').classList.remove('hidden');
+    document.getElementById('bottomNav').classList.remove('hidden');
+    document.getElementById('headerSubtitle').textContent =
+      'Jogador: ' + (getCurrentUser(db)?.username || 'Conta');
+    await renderPlayerDashboard();
+  }
+
+  async function showOwnerArea() {
+    const db = loadDB();
+    if (!db.isOwner || !db.currentUserId) return;
+    document.getElementById('btnBackToOwner').style.display = 'none';
+    document.getElementById('playerView').classList.add('hidden');
+    document.getElementById('bottomNav').classList.add('hidden');
+    document.getElementById('ownerView').classList.remove('hidden');
+    document.getElementById('headerSubtitle').textContent = 'Área do Proprietário';
+    await renderOwnerDashboard();
+  }
+
   function renderApp() {
     const db = loadDB();
+    const ownerSwitch = document.getElementById('btnBackToOwner');
+    if (ownerSwitch) ownerSwitch.style.display = db.isOwner ? 'block' : 'none';
     document.getElementById('authView').classList.add('hidden');
     document.getElementById('playerView').classList.add('hidden');
     document.getElementById('ownerView').classList.add('hidden');

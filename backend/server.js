@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import 'dotenv/config';
 import express from 'express';
 import helmet from 'helmet';
@@ -9,6 +11,7 @@ import pg from 'pg';
 import { randomBytes } from 'node:crypto';
 import { rateLimit } from 'express-rate-limit';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const { Pool } = pg;
 const PORT = Number(process.env.PORT || 3000);
@@ -138,19 +141,7 @@ function requireOwner(req, res, next) {
 }
 
 app.get('/', (req, res) => {
-  res.status(200).json({
-    ok: true,
-    name: 'CAHS COIN',
-    service: 'CAHS COIN API',
-    status: 'online',
-    message: 'Backend operacional.',
-    endpoints: {
-      health: '/api/health',
-      register: '/api/auth/register',
-      login: '/api/auth/login',
-      profile: '/api/auth/me'
-    }
-  });
+  res.sendFile(path.resolve(__dirname, '../index.html'));
 });
 
 app.get('/api/health', async (req, res) => {

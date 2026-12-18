@@ -599,12 +599,15 @@
     <div class="card">
       <div class="card-title">👑 Acesso do Proprietário</div>
       <div class="form-group">
+        <label>Utilizador do Proprietário</label>
+        <input type="text" id="ownerUserInput" autocomplete="username" placeholder="Utilizador configurado no Render" />
+      </div>
+      <div class="form-group">
         <label>Senha do Proprietário</label>
-        <input type="password" id="ownerPassInput" placeholder="Digite a senha de administrador" />
+        <input type="password" id="ownerPassInput" autocomplete="current-password" placeholder="Senha do proprietário" />
       </div>
       <button class="btn btn-gold btn-full" onclick="loginOwner()">Entrar no Painel Admin</button>
       <button class="btn btn-outline btn-full" style="margin-top:8px;" onclick="closeOwnerLogin()">Voltar</button>
-      <p style="font-size:11px; color:var(--muted); margin-top:10px; text-align:center;">Senha padrão: <b>admin123</b></p>
     </div>
   </div>
 
@@ -682,7 +685,6 @@
 
 <script>
   const DB_KEY = 'cahs_coin_db_v1';
-  const OWNER_PASS = 'admin123';
 
   // Inicializa Banco de Dados Local com dados de exemplo
   function loadDB() {
@@ -753,6 +755,58 @@
     localStorage.setItem(DB_KEY, JSON.stringify(db));
   }
 
+  async function authApi(endpoint, body = null) {
+    const options = {
+      method: body ? 'POST' : 'GET',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' }
+    };
+    if (body) options.body = JSON.stringify(body);
+
+    const response = await fetch(endpoint, options);
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      throw new Error(data.error || 'Erro de comunicação com o servidor.');
+    }
+    return data;
+  }
+
+  function syncAuthUser(apiUser) {
+    const db = loadDB();
+    const id = String(apiUser.id);
+
+    let user = db.users.find(u => String(u.id) === id);
+    if (!user) {
+      user = {
+        id,
+        username: apiUser.username,
+        contact: apiUser.contact || '',
+        balanceUSD: 0,
+        xp: 0,
+        level: 1,
+        inviteCode: '',
+        referredBy: null,
+        invitesCount: 0
+      };
+      db.users.push(user);
+    }
+
+    user.id = id;
+    user.username = apiUser.username;
+    user.contact = apiUser.contact || user.contact || '';
+    user.balanceUSD = Number(apiUser.balance_usd || 0);
+    user.xp = Number(apiUser.xp || 0);
+    user.level = Number(apiUser.level || 1);
+    user.inviteCode = apiUser.invite_code || user.inviteCode || '';
+    user.invitesCount = Number(apiUser.invites_count || user.invitesCount || 0);
+
+    db.currentUserId = id;
+    db.isOwner = apiUser.role === 'owner';
+    saveDB(db);
+    return user;
+  }
+
   function showToast(msg) {
     const el = document.getElementById('toast');
     el.textContent = msg;
@@ -773,61 +827,68 @@
     document.getElementById('tabRegBtn').classList.toggle('active', tab === 'register');
   }
 
-  function handleLogin() {
+  async function handleLogin() {
     const username = document.getElementById('loginUser').value.trim().toLowerCase();
     const pass = document.getElementById('loginPass').value;
-    const db = loadDB();
-    const user = db.users.find(u => u.username.toLowerCase() === username && u.password === pass);
-    if (!user) return showToast('❌ Usuário ou senha incorretos!');
-    db.currentUserId = user.id;
-    db.isOwner = false;
-    saveDB(db);
-    renderApp();
-    showToast(`Bem-vindo de volta, ${user.username}!`);
+
+    if (!username || !pass) return showToast('Preencha utilizador e senha.');
+
+    try {
+      await authApi('/api/auth/login', { username, password: pass });
+      const session = await authApi('/api/auth/me');
+      if (session.user.role !== 'player') {
+        await authApi('/api/auth/logout', {});
+        throw new Error('Esta conta não é uma conta de jogador.');
+      }
+
+      const user = syncAuthUser(session.user);
+      document.getElementById('loginPass').value = '';
+      renderApp();
+      showToast(`Bem-vindo de volta, ${user.username}!`);
+    } catch (error) {
+      showToast('❌ ' + error.message);
+    }
   }
 
-  function handleRegister() {
-    const username = document.getElementById('regUser').value.trim();
+  async function handleRegister() {
+    const username = document.getElementById('regUser').value.trim().toLowerCase();
     const contact = document.getElementById('regContact').value.trim();
     const pass = document.getElementById('regPass').value;
     const inviteCode = document.getElementById('regInvite').value.trim().toUpperCase();
 
-    if (!username || !contact || !pass) return showToast('Preencha nome, contacto e senha!');
-    const db = loadDB();
-    if (db.users.some(u => u.username.toLowerCase() === username.toLowerCase())) {
-      return showToast('Este nome de usuário já existe!');
+    if (!username || !contact || !pass) {
+      return showToast('Preencha nome, contacto e senha!');
+    }
+    if (pass.length < 8) {
+      return showToast('A senha deve ter pelo menos 8 caracteres.');
     }
 
-    let inviter = null;
-    if (inviteCode) {
-      inviter = db.users.find(u => u.inviteCode === inviteCode);
-      if (!inviter) return showToast('Código de convite inválido!');
-      inviter.balanceUSD += 10; // Bônus de 10 USD por convite
-      inviter.invitesCount += 1;
+    try {
+      await authApi('/api/auth/register', {
+        username,
+        contact,
+        password: pass,
+        inviteCode
+      });
+
+      const session = await authApi('/api/auth/me');
+      const user = syncAuthUser(session.user);
+
+      document.getElementById('regPass').value = '';
+      renderApp();
+      showToast(`Conta criada com sucesso! Bem-vindo, ${user.username}.`);
+    } catch (error) {
+      showToast('❌ ' + error.message);
     }
-
-    const newUser = {
-      id: 'u' + Date.now(),
-      username,
-      contact,
-      password: pass,
-      balanceUSD: 0,
-      xp: 0,
-      level: 1,
-      inviteCode: 'CAHS-' + Math.floor(1000 + Math.random() * 9000),
-      referredBy: inviter ? inviter.inviteCode : null,
-      invitesCount: 0
-    };
-
-    db.users.push(newUser);
-    db.currentUserId = newUser.id;
-    db.isOwner = false;
-    saveDB(db);
-    renderApp();
-    showToast(inviter ? `Conta criada! ${inviter.username} ganhou +10 USD de bônus.` : 'Conta criada com sucesso!');
   }
 
-  function logout() {
+  async function logout() {
+    try {
+      await authApi('/api/auth/logout', {});
+    } catch (error) {
+      console.error('Erro ao terminar sessão:', error);
+    }
+
     const db = loadDB();
     db.currentUserId = null;
     db.isOwner = false;
@@ -973,15 +1034,30 @@
     renderApp();
   }
 
-  function loginOwner() {
-    const pass = document.getElementById('ownerPassInput').value;
-    if (pass !== OWNER_PASS) return showToast('❌ Senha do proprietário incorreta!');
-    const db = loadDB();
-    db.isOwner = true;
-    saveDB(db);
-    document.getElementById('ownerPassInput').value = '';
-    renderApp();
-    showToast('👑 Bem-vindo à Área do Proprietário!');
+  async function loginOwner() {
+    const username = document.getElementById('ownerUserInput').value.trim().toLowerCase();
+    const password = document.getElementById('ownerPassInput').value;
+
+    if (!username || !password) {
+      return showToast('Introduza o utilizador e a senha do proprietário.');
+    }
+
+    try {
+      await authApi('/api/auth/login', { username, password });
+      const session = await authApi('/api/auth/me');
+
+      if (session.user.role !== 'owner') {
+        await authApi('/api/auth/logout', {});
+        throw new Error('Esta conta não tem permissões de proprietário.');
+      }
+
+      syncAuthUser(session.user);
+      document.getElementById('ownerPassInput').value = '';
+      renderApp();
+      showToast('👑 Bem-vindo à Área do Proprietário!');
+    } catch (error) {
+      showToast('❌ ' + error.message);
+    }
   }
 
   function approveWithdrawal(id) {
@@ -1217,8 +1293,21 @@
     }
   }
 
-  // Iniciar app
-  renderApp();
+  async function restoreSession() {
+    try {
+      const session = await authApi('/api/auth/me');
+      syncAuthUser(session.user);
+    } catch {
+      const db = loadDB();
+      db.currentUserId = null;
+      db.isOwner = false;
+      saveDB(db);
+    }
+    renderApp();
+  }
+
+  // Restaurar sessão segura do servidor ao abrir a aplicação
+  restoreSession();
 </script>
 </body>
 </html>

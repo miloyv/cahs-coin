@@ -755,15 +755,17 @@
     localStorage.setItem(DB_KEY, JSON.stringify(db));
   }
 
+  const AUTH_API_BASE = 'https://cahs-coin-backend-ao.onrender.com';
+
   async function authApi(endpoint, body = null) {
     const options = {
       method: body ? 'POST' : 'GET',
-      credentials: 'same-origin',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' }
     };
     if (body) options.body = JSON.stringify(body);
 
-    const response = await fetch(endpoint, options);
+    const response = await fetch(AUTH_API_BASE + endpoint, options);
     const data = await response.json().catch(() => ({}));
 
     if (!response.ok) {

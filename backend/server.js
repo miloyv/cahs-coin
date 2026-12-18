@@ -80,6 +80,21 @@ async function setupDatabase() {
     );
   `);
 
+
+  await pool.query(`
+    ALTER TABLE cahs_withdrawals
+      ADD COLUMN IF NOT EXISTS converted_amount NUMERIC(18,2);
+
+    CREATE TABLE IF NOT EXISTS cahs_settings (
+      setting_key VARCHAR(50) PRIMARY KEY,
+      setting_value NUMERIC(18,6) NOT NULL
+    );
+
+    INSERT INTO cahs_settings (setting_key, setting_value)
+      VALUES ('rate_aoa', 917.15), ('rate_eur', 0.93)
+      ON CONFLICT (setting_key) DO NOTHING;
+  `);
+
   if (process.env.OWNER_USERNAME && process.env.OWNER_PASSWORD) {
     const username = process.env.OWNER_USERNAME.trim().toLowerCase();
     const hash = await bcrypt.hash(process.env.OWNER_PASSWORD, 12);
@@ -118,7 +133,7 @@ async function requireAuth(req, res, next) {
 
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
     const result = await pool.query(
-      'SELECT id, username, contact, role, balance_usd, xp, level, invite_code FROM cahs_users WHERE id = $1',
+      'SELECT id, username, contact, role, balance_usd, xp, level, invite_code, invites_count FROM cahs_users WHERE id = $1',
       [decoded.id]
     );
 
@@ -271,6 +286,364 @@ app.get('/api/owner/overview', requireAuth, requireOwner, async (req, res) => {
     res.status(500).json({ error: 'Erro ao consultar painel.' });
   }
 });
+
+
+// CAHS_FINANCIAL_ROUTES_V1
+async function getRates(db = pool) {
+  const r = await db.query(
+    "SELECT setting_key, setting_value FROM cahs_settings"
+  );
+  const values = Object.fromEntries(
+    r.rows.map(x => [x.setting_key, Number(x.setting_value)])
+  );
+  return {
+    AOA: values.rate_aoa ?? 917.15,
+    EUR: values.rate_eur ?? 0.93
+  };
+}
+
+app.get('/api/player/dashboard', requireAuth, async (req, res) => {
+  try {
+    if (req.user.role !== 'player')
+      return res.status(403).json({ error: 'Área reservada aos jogadores.' });
+
+    const [userResult, withdrawals, ranking, rates] = await Promise.all([
+      pool.query(
+        `SELECT id, username, contact, balance_usd, xp, level,
+                invite_code, invites_count, created_at
+         FROM cahs_users WHERE id = $1`,
+        [req.user.id]
+      ),
+      pool.query(
+        `SELECT id, amount_usd, currency, destination, status,
+                converted_amount, created_at
+         FROM cahs_withdrawals WHERE user_id = $1
+         ORDER BY created_at DESC LIMIT 100`,
+        [req.user.id]
+      ),
+      pool.query(
+        `SELECT username, balance_usd, level
+         FROM cahs_users WHERE role = 'player'
+         ORDER BY balance_usd DESC LIMIT 20`
+      ),
+      getRates()
+    ]);
+
+    res.json({
+      ok: true,
+      user: userResult.rows[0],
+      withdrawals: withdrawals.rows,
+      ranking: ranking.rows,
+      rates
+    });
+  } catch (error) {
+    console.error('Player dashboard:', error);
+    res.status(500).json({ error: 'Erro ao carregar a conta.' });
+  }
+});
+
+app.post('/api/games/play', requireAuth, async (req, res) => {
+  if (req.user.role !== 'player')
+    return res.status(403).json({ error: 'Apenas jogadores podem jogar.' });
+
+  const game = Number(req.body.gameType);
+  if (![1, 2, 3, 4].includes(game))
+    return res.status(400).json({ error: 'Jogo inválido.' });
+
+  const rewards = { 1: 10, 2: 20, 3: 60 };
+  const reward = game === 4
+    ? [10, 30, 40, 50][Math.floor(Math.random() * 4)]
+    : rewards[game];
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const locked = await client.query(
+      'SELECT id, balance_usd, xp, level FROM cahs_users WHERE id = $1 FOR UPDATE',
+      [req.user.id]
+    );
+    if (!locked.rows.length) throw new Error('Conta não encontrada.');
+
+    const player = locked.rows[0];
+    if (game === 4 && Number(player.level) < 5) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'O Jogo VIP exige nível 5.' });
+    }
+
+    const updated = await client.query(`
+      UPDATE cahs_users
+      SET balance_usd = balance_usd + $2,
+          level = level + FLOOR((xp + 25)::numeric / 50)::integer,
+          xp = (xp + 25) % 50
+      WHERE id = $1
+      RETURNING id, username, balance_usd, xp, level
+    `, [req.user.id, reward]);
+
+    await client.query(
+      `INSERT INTO cahs_audit_logs (actor_id, action, details)
+       VALUES ($1, 'game_reward', $2::jsonb)`,
+      [req.user.id, JSON.stringify({ game, reward, xp: 25 })]
+    );
+
+    await client.query('COMMIT');
+    res.json({ ok: true, game, reward, xpEarned: 25, user: updated.rows[0] });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Game:', error);
+    res.status(500).json({ error: 'Não foi possível concluir a jogada.' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/withdrawals', requireAuth, async (req, res) => {
+  if (req.user.role !== 'player')
+    return res.status(403).json({ error: 'Apenas jogadores podem levantar.' });
+
+  const amount = Number(req.body.amount);
+  const currency = String(req.body.currency || '').toUpperCase();
+  const destination = String(req.body.destination || '').trim();
+
+  if (!Number.isFinite(amount) || amount < 10 || amount > 10000000)
+    return res.status(400).json({ error: 'Valor de levantamento inválido.' });
+  if (!['AOA', 'EUR', 'USD'].includes(currency))
+    return res.status(400).json({ error: 'Moeda inválida.' });
+  if (!destination || destination.length > 300)
+    return res.status(400).json({ error: 'Destino de pagamento inválido.' });
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const locked = await client.query(
+      'SELECT balance_usd FROM cahs_users WHERE id = $1 FOR UPDATE',
+      [req.user.id]
+    );
+    if (!locked.rows.length) throw new Error('Conta não encontrada.');
+    if (Number(locked.rows[0].balance_usd) < amount) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Saldo insuficiente.' });
+    }
+
+    const rates = await getRates(client);
+    const converted = currency === 'USD'
+      ? amount
+      : amount * rates[currency];
+
+    await client.query(
+      'UPDATE cahs_users SET balance_usd = balance_usd - $2 WHERE id = $1',
+      [req.user.id, amount]
+    );
+
+    const inserted = await client.query(`
+      INSERT INTO cahs_withdrawals
+        (user_id, amount_usd, currency, destination, converted_amount)
+      VALUES ($1, $2, $3, $4, $5)
+      RETURNING id, amount_usd, currency, destination, status,
+                converted_amount, created_at
+    `, [req.user.id, amount, currency, destination, converted]);
+
+    await client.query(
+      `INSERT INTO cahs_audit_logs (actor_id, action, details)
+       VALUES ($1, 'withdrawal_requested', $2::jsonb)`,
+      [req.user.id, JSON.stringify({ withdrawalId: inserted.rows[0].id, amount, currency })]
+    );
+
+    await client.query('COMMIT');
+    res.status(201).json({ ok: true, withdrawal: inserted.rows[0] });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Withdrawal:', error);
+    res.status(500).json({ error: 'Não foi possível criar o levantamento.' });
+  } finally {
+    client.release();
+  }
+});
+
+app.get('/api/owner/dashboard', requireAuth, requireOwner, async (req, res) => {
+  try {
+    const [overview, users, withdrawals, ranking, rates] = await Promise.all([
+      pool.query(`
+        SELECT
+          (SELECT COUNT(*) FROM cahs_users WHERE role = 'player') AS players,
+          (SELECT COALESCE(SUM(balance_usd), 0) FROM cahs_users WHERE role = 'player') AS total_balance,
+          (SELECT COUNT(*) FROM cahs_withdrawals WHERE status = 'pending') AS pending_withdrawals
+      `),
+      pool.query(`
+        SELECT id, username, contact, role, balance_usd, xp, level,
+               invite_code, invites_count, created_at
+        FROM cahs_users WHERE role = 'player'
+        ORDER BY created_at DESC LIMIT 500
+      `),
+      pool.query(`
+        SELECT w.id, w.user_id, u.username, w.amount_usd,
+               w.currency, w.destination, w.status,
+               w.converted_amount, w.created_at
+        FROM cahs_withdrawals w
+        JOIN cahs_users u ON u.id = w.user_id
+        ORDER BY w.created_at DESC LIMIT 500
+      `),
+      pool.query(`
+        SELECT username, balance_usd, level
+        FROM cahs_users WHERE role = 'player'
+        ORDER BY balance_usd DESC LIMIT 20
+      `),
+      getRates()
+    ]);
+
+    res.json({
+      ok: true,
+      overview: overview.rows[0],
+      users: users.rows,
+      withdrawals: withdrawals.rows,
+      ranking: ranking.rows,
+      rates
+    });
+  } catch (error) {
+    console.error('Owner dashboard:', error);
+    res.status(500).json({ error: 'Erro ao carregar painel do proprietário.' });
+  }
+});
+
+app.post('/api/owner/withdrawals/:id/approve', requireAuth, requireOwner, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const found = await client.query(
+      'SELECT id, status FROM cahs_withdrawals WHERE id = $1 FOR UPDATE',
+      [req.params.id]
+    );
+    if (!found.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Levantamento não encontrado.' });
+    }
+    if (found.rows[0].status !== 'pending') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Este pedido já foi processado.' });
+    }
+
+    await client.query(
+      "UPDATE cahs_withdrawals SET status = 'approved' WHERE id = $1",
+      [req.params.id]
+    );
+    await client.query(
+      `INSERT INTO cahs_audit_logs (actor_id, action, details)
+       VALUES ($1, 'withdrawal_approved', $2::jsonb)`,
+      [req.user.id, JSON.stringify({ withdrawalId: req.params.id, manualPayment: true })]
+    );
+    await client.query('COMMIT');
+    res.json({ ok: true, message: 'Pedido aprovado. O pagamento continua manual.' });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Approve withdrawal:', error);
+    res.status(500).json({ error: 'Erro ao aprovar pedido.' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/owner/withdrawals/:id/reject', requireAuth, requireOwner, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const found = await client.query(
+      'SELECT id, user_id, amount_usd, status FROM cahs_withdrawals WHERE id = $1 FOR UPDATE',
+      [req.params.id]
+    );
+    if (!found.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Levantamento não encontrado.' });
+    }
+    const w = found.rows[0];
+    if (w.status !== 'pending') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Este pedido já foi processado.' });
+    }
+
+    await client.query(
+      "UPDATE cahs_withdrawals SET status = 'rejected' WHERE id = $1",
+      [w.id]
+    );
+    await client.query(
+      'UPDATE cahs_users SET balance_usd = balance_usd + $2 WHERE id = $1',
+      [w.user_id, w.amount_usd]
+    );
+    await client.query(
+      `INSERT INTO cahs_audit_logs (actor_id, action, details)
+       VALUES ($1, 'withdrawal_rejected_refunded', $2::jsonb)`,
+      [req.user.id, JSON.stringify({ withdrawalId: w.id, userId: w.user_id })]
+    );
+    await client.query('COMMIT');
+    res.json({ ok: true, message: 'Pedido rejeitado e saldo devolvido.' });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Reject withdrawal:', error);
+    res.status(500).json({ error: 'Erro ao rejeitar pedido.' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/owner/users/:id/password', requireAuth, requireOwner, async (req, res) => {
+  const password = String(req.body.password || '');
+  if (password.length < 8 || password.length > 100)
+    return res.status(400).json({ error: 'A nova senha deve ter entre 8 e 100 caracteres.' });
+
+  try {
+    const hash = await bcrypt.hash(password, 12);
+    const result = await pool.query(
+      "UPDATE cahs_users SET password_hash = $1 WHERE id = $2 AND role = 'player' RETURNING id",
+      [hash, req.params.id]
+    );
+    if (!result.rows.length)
+      return res.status(404).json({ error: 'Jogador não encontrado.' });
+
+    await pool.query(
+      `INSERT INTO cahs_audit_logs (actor_id, action, details)
+       VALUES ($1, 'player_password_changed', $2::jsonb)`,
+      [req.user.id, JSON.stringify({ playerId: req.params.id })]
+    );
+    res.json({ ok: true, message: 'Senha atualizada com segurança.' });
+  } catch (error) {
+    console.error('Password reset:', error);
+    res.status(500).json({ error: 'Não foi possível atualizar a senha.' });
+  }
+});
+
+app.post('/api/owner/rates', requireAuth, requireOwner, async (req, res) => {
+  const aoa = Number(req.body.aoa);
+  const eur = Number(req.body.eur);
+  if (!Number.isFinite(aoa) || !Number.isFinite(eur) ||
+      aoa <= 0 || eur <= 0 || aoa > 100000000 || eur > 100000) {
+    return res.status(400).json({ error: 'Taxas inválidas.' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`
+      INSERT INTO cahs_settings (setting_key, setting_value)
+      VALUES ('rate_aoa', $1), ('rate_eur', $2)
+      ON CONFLICT (setting_key)
+      DO UPDATE SET setting_value = EXCLUDED.setting_value
+    `, [aoa, eur]);
+    await client.query(
+      `INSERT INTO cahs_audit_logs (actor_id, action, details)
+       VALUES ($1, 'exchange_rates_updated', $2::jsonb)`,
+      [req.user.id, JSON.stringify({ aoa, eur })]
+    );
+    await client.query('COMMIT');
+    res.json({ ok: true, rates: { AOA: aoa, EUR: eur } });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Rates:', error);
+    res.status(500).json({ error: 'Não foi possível guardar as taxas.' });
+  } finally {
+    client.release();
+  }
+});
+
 
 app.use((req, res) => res.status(404).json({ error: 'Rota não encontrada.' }));
 

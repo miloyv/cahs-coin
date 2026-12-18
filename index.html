@@ -414,13 +414,7 @@
       </div>
     </div>
 
-    <div class="card" style="text-align:center;">
-      <div style="font-size:13px; font-weight:700; color:var(--gold); margin-bottom:4px;">Contas de Teste Rápido</div>
-      <p style="font-size:12px; color:var(--muted); margin-bottom:8px;">
-        Jogador Demo: <b>carlos</b> / Senha: <b>1234</b><br>
-        Senha do Proprietário: <b>admin123</b>
-      </p>
-    </div>
+
   </div>
 
   <!-- ================= ÁREA DO JOGADOR ================= -->
@@ -686,68 +680,38 @@
 <script>
   const DB_KEY = 'cahs_coin_db_v1';
 
-  // Inicializa Banco de Dados Local com dados de exemplo
+  // Base local sem contas fictícias: os dados reais vêm do PostgreSQL.
   function loadDB() {
-    let db = JSON.parse(localStorage.getItem(DB_KEY));
-    if (!db) {
+    let db;
+    try {
+      db = JSON.parse(localStorage.getItem(DB_KEY) || 'null');
+    } catch {
+      db = null;
+    }
+
+    if (!db || typeof db !== 'object') {
       db = {
         rates: { AOA: 917.15, EUR: 0.93 },
         currentUserId: null,
         isOwner: false,
-        users: [
-          {
-            id: 'u1',
-            username: 'carlos',
-            contact: '+244 923 111 222',
-            password: '1234',
-            balanceUSD: 120,
-            xp: 0,
-            level: 1,
-            inviteCode: 'CAHS-1001',
-            referredBy: null,
-            invitesCount: 1
-          },
-          {
-            id: 'u2',
-            username: 'ana_luanda',
-            contact: '+244 912 333 444',
-            password: 'ana123',
-            balanceUSD: 460,
-            xp: 25,
-            level: 6,
-            inviteCode: 'CAHS-1002',
-            referredBy: 'CAHS-1001',
-            invitesCount: 3
-          },
-          {
-            id: 'u3',
-            username: 'pedro_vip',
-            contact: 'pedro@email.com',
-            password: 'pedro123',
-            balanceUSD: 290,
-            xp: 0,
-            level: 4,
-            inviteCode: 'CAHS-1003',
-            referredBy: null,
-            invitesCount: 0
-          }
-        ],
-        withdrawals: [
-          {
-            id: 'w1',
-            userId: 'u2',
-            username: 'ana_luanda',
-            amountUSD: 50,
-            currency: 'AOA',
-            convertedAmount: (50 * 917.15).toFixed(2) + ' Kz',
-            destination: 'AO06 0040 0000 1234 5678 9012 3',
-            status: 'pending',
-            date: new Date().toLocaleDateString('pt-PT')
-          }
-        ]
+        users: [],
+        withdrawals: []
       };
-      saveDB(db);
     }
+
+    db.rates ||= { AOA: 917.15, EUR: 0.93 };
+    db.users = Array.isArray(db.users) ? db.users : [];
+    db.withdrawals = Array.isArray(db.withdrawals) ? db.withdrawals : [];
+
+    // Remove exclusivamente os registos de demonstração conhecidos.
+    db.users = db.users.filter(
+      u => !['u1', 'u2', 'u3'].includes(String(u.id))
+    );
+    db.withdrawals = db.withdrawals.filter(
+      w => String(w.id) !== 'w1'
+    );
+
+    saveDB(db);
     return db;
   }
 
@@ -899,55 +863,42 @@
   }
 
   // ==================== JOGADOR & JOGOS ====================
+
+  function escapeHTML(value) {
+    return String(value ?? '').replace(/[&<>"']/g, char => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    })[char]);
+  }
+
+  function safeInlineId(value) {
+    const id = String(value ?? '');
+    return /^[A-Za-z0-9_-]+$/.test(id) ? id : '';
+  }
+
   function getCurrentUser(db) {
     return db.users.find(u => u.id === db.currentUserId);
   }
 
-  function playGame(gameType) {
-    const db = loadDB();
-    const user = getCurrentUser(db);
-    if (!user) return;
 
-    let reward = 0;
-    let gameTitle = '';
-
-    if (gameType === 1) {
-      reward = 10;
-      gameTitle = 'Jogo 1 (Moeda Rápida)';
-    } else if (gameType === 2) {
-      reward = 20;
-      gameTitle = 'Jogo 2 (Dado da Sorte)';
-    } else if (gameType === 3) {
-      reward = 60;
-      gameTitle = 'Jogo 3 (Roleta Ouro)';
-    } else if (gameType === 4) {
-      if (user.level < 5) {
-        return showToast(`🔒 O Jogo 4 exige Nível 5! Você está no Nível ${user.level}.`);
-      }
-      const options = [50, 10, 40, 30];
-      reward = options[Math.floor(Math.random() * options.length)];
-      gameTitle = 'Jogo 4 (Cofre VIP)';
-    }
-
-    user.balanceUSD += reward;
-    user.xp += 25; // 2 jogadas = +1 nível (50 XP por nível)
-    let leveledUp = false;
-    if (user.xp >= 50) {
-      user.xp -= 50;
-      user.level += 1;
-      leveledUp = true;
-    }
-
-    saveDB(db);
-    renderPlayerDashboard();
-
-    const log = `🎉 Você jogou <b>${gameTitle}</b> e ganhou <b style="color:var(--green)">+${reward} USD</b>!`;
-    document.getElementById('lastPlayLog').innerHTML = log;
-
-    if (leveledUp) {
-      showToast(`⭐ SUBIU DE NÍVEL! Agora você é Nível ${user.level}! (+${reward} USD)`);
-    } else {
-      showToast(`+${reward} USD adicionados ao seu saldo!`);
+  async function playGame(gameType) {
+    const titles = {
+      1: 'Jogo 1 (Moeda Rápida)',
+      2: 'Jogo 2 (Dado da Sorte)',
+      3: 'Jogo 3 (Roleta Ouro)',
+      4: 'Jogo 4 (Cofre VIP)'
+    };
+    try {
+      const result = await authApi('/api/games/play', { gameType });
+      await renderPlayerDashboard();
+      const log = `🎉 Você jogou <b>${titles[gameType]}</b> e ganhou <b style="color:var(--green)">+${result.reward} USD</b>!`;
+      document.getElementById('lastPlayLog').textContent = `🎉 Você jogou ${titles[gameType]} e ganhou +${Number(result.reward)} USD!`;
+      showToast(`+${result.reward} USD adicionados ao seu saldo!`);
+    } catch (error) {
+      showToast('❌ ' + error.message);
     }
   }
 
@@ -957,17 +908,11 @@
     showToast(`Código ${code} copiado!`);
   }
 
+
   function simulateReferral() {
-    const db = loadDB();
-    const user = getCurrentUser(db);
-    user.balanceUSD += 10;
-    user.invitesCount += 1;
-    saveDB(db);
-    renderPlayerDashboard();
-    showToast('🤝 Convite confirmado! Você recebeu +10 USD de bônus!');
+    showToast('Partilhe o seu código. O bônus de 10 USD é creditado pelo servidor quando um novo jogador se regista com esse código.');
   }
 
-  // ==================== CONVERSOR & SAQUE ====================
   function updateConverter() {
     const db = loadDB();
     const usd = parseFloat(document.getElementById('convUSD').value) || 0;
@@ -987,43 +932,28 @@
     document.getElementById('withdrawConvertedPreview').textContent = text;
   }
 
-  function requestWithdrawal() {
-    const db = loadDB();
-    const user = getCurrentUser(db);
-    const amount = parseFloat(document.getElementById('withdrawAmount').value);
+
+  async function requestWithdrawal() {
+    const amount = Number(document.getElementById('withdrawAmount').value);
     const currency = document.getElementById('withdrawCurrency').value;
-    const dest = document.getElementById('withdrawDest').value.trim();
+    const destination = document.getElementById('withdrawDest').value.trim();
 
-    if (!amount || amount < 10) return showToast('Valor mínimo de saque é $10 USD.');
-    if (amount > user.balanceUSD) return showToast('Saldo insuficiente!');
-    if (!dest) return showToast('Informe o IBAN, Express ou conta de destino!');
+    if (!Number.isFinite(amount) || amount < 10)
+      return showToast('Valor mínimo de levantamento é $10 USD.');
+    if (!destination)
+      return showToast('Informe o IBAN, Express ou conta de destino!');
 
-    let converted = '';
-    if (currency === 'AOA') converted = formatMoney(amount * db.rates.AOA) + ' Kz';
-    else if (currency === 'EUR') converted = '€' + formatMoney(amount * db.rates.EUR);
-    else converted = '$' + formatMoney(amount) + ' USD';
-
-    user.balanceUSD -= amount;
-    db.withdrawals.unshift({
-      id: 'w' + Date.now(),
-      userId: user.id,
-      username: user.username,
-      amountUSD: amount,
-      currency,
-      convertedAmount: converted,
-      destination: dest,
-      status: 'pending',
-      date: new Date().toLocaleDateString('pt-PT')
-    });
-
-    saveDB(db);
-    document.getElementById('withdrawAmount').value = '';
-    document.getElementById('withdrawDest').value = '';
-    renderPlayerDashboard();
-    showToast('✅ Pedido de saque enviado para aprovação do Proprietário!');
+    try {
+      await authApi('/api/withdrawals', { amount, currency, destination });
+      document.getElementById('withdrawAmount').value = '';
+      document.getElementById('withdrawDest').value = '';
+      await renderPlayerDashboard();
+      showToast('✅ Pedido enviado para aprovação do proprietário!');
+    } catch (error) {
+      showToast('❌ ' + error.message);
+    }
   }
 
-  // ==================== ÁREA DO PROPRIETÁRIO ====================
   function openOwnerLogin() {
     document.getElementById('authView').classList.add('hidden');
     document.getElementById('playerView').classList.add('hidden');
@@ -1062,54 +992,60 @@
     }
   }
 
-  function approveWithdrawal(id) {
-    const db = loadDB();
-    const w = db.withdrawals.find(x => x.id === id);
-    if (w) w.status = 'approved';
-    saveDB(db);
-    renderOwnerDashboard();
-    showToast('✅ Saque aprovado!');
-  }
 
-  function rejectWithdrawal(id) {
-    const db = loadDB();
-    const w = db.withdrawals.find(x => x.id === id);
-    if (w && w.status === 'pending') {
-      w.status = 'rejected';
-      const user = db.users.find(u => u.id === w.userId);
-      if (user) user.balanceUSD += w.amountUSD; // Devolve o saldo ao jogador
+  async function approveWithdrawal(id) {
+    try {
+      await authApi(`/api/owner/withdrawals/${encodeURIComponent(id)}/approve`, {});
+      await renderOwnerDashboard();
+      showToast('✅ Pedido aprovado. O pagamento continua manual.');
+    } catch (error) {
+      showToast('❌ ' + error.message);
     }
-    saveDB(db);
-    renderOwnerDashboard();
-    showToast('❌ Saque rejeitado e saldo devolvido ao jogador.');
   }
 
-  function recoverUserPassword(userId) {
+
+  async function rejectWithdrawal(id) {
+    try {
+      await authApi(`/api/owner/withdrawals/${encodeURIComponent(id)}/reject`, {});
+      await renderOwnerDashboard();
+      showToast('Pedido rejeitado e saldo devolvido ao jogador.');
+    } catch (error) {
+      showToast('❌ ' + error.message);
+    }
+  }
+
+
+  async function recoverUserPassword(userId) {
     const input = document.getElementById('newPass_' + userId);
-    const newPass = input.value.trim();
-    if (!newPass) return showToast('Digite a nova senha para o jogador!');
-    const db = loadDB();
-    const user = db.users.find(u => u.id === userId);
-    if (user) {
-      user.password = newPass;
-      saveDB(db);
-      renderPasswordRecoveryList();
-      showToast(`🔑 Senha de "${user.username}" alterada para: ${newPass}`);
+    const password = input.value;
+    if (!password || password.length < 8)
+      return showToast('A nova senha deve ter pelo menos 8 caracteres.');
+
+    try {
+      await authApi(`/api/owner/users/${encodeURIComponent(userId)}/password`, { password });
+      input.value = '';
+      showToast('🔑 Senha atualizada com segurança.');
+    } catch (error) {
+      showToast('❌ ' + error.message);
     }
   }
 
-  function saveExchangeRates() {
-    const aoa = parseFloat(document.getElementById('admRateAOA').value);
-    const eur = parseFloat(document.getElementById('admRateEUR').value);
-    if (!aoa || !eur || aoa <= 0 || eur <= 0) return showToast('Taxas inválidas!');
-    const db = loadDB();
-    db.rates.AOA = aoa;
-    db.rates.EUR = eur;
-    saveDB(db);
-    showToast('💱 Taxas de câmbio atualizadas!');
+
+  async function saveExchangeRates() {
+    const aoa = Number(document.getElementById('admRateAOA').value);
+    const eur = Number(document.getElementById('admRateEUR').value);
+    if (!Number.isFinite(aoa) || !Number.isFinite(eur) || aoa <= 0 || eur <= 0)
+      return showToast('Taxas inválidas!');
+
+    try {
+      await authApi('/api/owner/rates', { aoa, eur });
+      await renderOwnerDashboard();
+      showToast('💱 Taxas atualizadas no servidor!');
+    } catch (error) {
+      showToast('❌ ' + error.message);
+    }
   }
 
-  // ==================== RENDERIZAÇÃO ====================
   function switchPlayerTab(secId, btn) {
     ['secGames', 'secInvite', 'secWallet', 'secRanking'].forEach(id => {
       document.getElementById(id).classList.add('hidden');
@@ -1121,149 +1057,210 @@
     if (secId === 'secRanking') { renderRanking('playerRankingList'); }
   }
 
+
   function renderRanking(targetId) {
     const db = loadDB();
-    const sorted = [...db.users].sort((a, b) => b.balanceUSD - a.balanceUSD);
+    const sorted = Array.isArray(db.ranking) && db.ranking.length
+      ? db.ranking
+      : [...db.users].sort((a, b) => b.balanceUSD - a.balanceUSD);
     const el = document.getElementById(targetId);
+    if (!el) return;
+
     el.innerHTML = sorted.map((u, i) => `
       <div class="list-item">
         <div>
-          <b>#${i + 1} ${u.username}</b>
-          <div style="font-size:11px; color:var(--muted);">Nível ${u.level} • Convites: ${u.invitesCount}</div>
+          <b>#${i + 1} ${escapeHTML(u.username)}</b>
+          <div style="font-size:11px;color:var(--muted);">Nível ${u.level || 1}</div>
         </div>
         <div style="text-align:right;">
           <b style="color:var(--gold);">$${formatMoney(u.balanceUSD)} USD</b>
-          <div style="font-size:11px; color:var(--green);">${formatMoney(u.balanceUSD * db.rates.AOA)} Kz</div>
+          <div style="font-size:11px;color:var(--green);">${formatMoney(u.balanceUSD * db.rates.AOA)} Kz</div>
         </div>
       </div>
     `).join('');
   }
 
-  function renderPlayerDashboard() {
-    const db = loadDB();
-    const user = getCurrentUser(db);
-    if (!user) return;
 
-    document.getElementById('playerBalanceUSD').textContent = `$${formatMoney(user.balanceUSD)} USD`;
-    document.getElementById('playerBalanceAOA').textContent = `≈ ${formatMoney(user.balanceUSD * db.rates.AOA)} Kz (AO)`;
-    document.getElementById('playerBalanceEUR').textContent = `≈ €${formatMoney(user.balanceUSD * db.rates.EUR)} EUR`;
-    document.getElementById('playerLevelBadge').textContent = `Nível ${user.level}`;
-    document.getElementById('xpLabel').textContent = `XP: ${user.xp} / 50 (Para Nível ${user.level + 1})`;
-    document.getElementById('xpProgress').style.width = `${(user.xp / 50) * 100}%`;
+  async function renderPlayerDashboard() {
+    try {
+      const data = await authApi('/api/player/dashboard');
+      syncAuthUser(data.user);
 
-    // Jogo 4 bloqueio/desbloqueio
-    const g4Card = document.getElementById('game4Card');
-    const g4Lock = document.getElementById('game4LockText');
-    const g4Btn = document.getElementById('btnPlayGame4');
-    if (user.level >= 5) {
-      g4Card.classList.remove('locked');
-      g4LockText.textContent = '✅ Desbloqueado!';
-      g4LockText.style.color = 'var(--green)';
-      g4Btn.textContent = 'Jogar VIP';
-      document.getElementById('vipStatusLabel').textContent = 'Jogo 4 VIP Liberado!';
-    } else {
-      g4Card.classList.add('locked');
-      g4LockText.textContent = `🔒 Falta Nível 5 (Atual: ${user.level})`;
-      g4LockText.style.color = 'var(--red)';
-      g4Btn.textContent = 'Bloqueado (Nív. 5)';
-      document.getElementById('vipStatusLabel').textContent = 'Jogo 4 libera no Nível 5';
+      const db = loadDB();
+      const user = db.users.find(u => String(u.id) === String(data.user.id));
+      if (!user) throw new Error('Não foi possível carregar a conta.');
+
+      db.rates = data.rates || db.rates;
+      db.withdrawals = (data.withdrawals || []).map(w => ({
+        id: String(w.id),
+        userId: String(data.user.id),
+        username: user.username,
+        amountUSD: Number(w.amount_usd),
+        currency: w.currency,
+        convertedAmount: w.currency === 'AOA'
+          ? formatMoney(Number(w.converted_amount)) + ' Kz'
+          : w.currency === 'EUR'
+            ? '€' + formatMoney(Number(w.converted_amount))
+            : '$' + formatMoney(Number(w.converted_amount)) + ' USD',
+        destination: w.destination,
+        status: w.status,
+        date: new Date(w.created_at).toLocaleDateString('pt-PT')
+      }));
+      db.ranking = (data.ranking || []).map(u => ({
+        username: u.username,
+        balanceUSD: Number(u.balance_usd),
+        level: Number(u.level)
+      }));
+      saveDB(db);
+
+      document.getElementById('playerBalanceUSD').textContent = `$${formatMoney(user.balanceUSD)} USD`;
+      document.getElementById('playerBalanceAOA').textContent = `≈ ${formatMoney(user.balanceUSD * db.rates.AOA)} Kz (AO)`;
+      document.getElementById('playerBalanceEUR').textContent = `≈ €${formatMoney(user.balanceUSD * db.rates.EUR)} EUR`;
+      document.getElementById('playerLevelBadge').textContent = `Nível ${user.level}`;
+      document.getElementById('xpLabel').textContent = `XP: ${user.xp} / 50 (Para Nível ${user.level + 1})`;
+      document.getElementById('xpProgress').style.width = `${(user.xp / 50) * 100}%`;
+
+      const g4Card = document.getElementById('game4Card');
+      const g4Lock = document.getElementById('game4LockText');
+      const g4Btn = document.getElementById('btnPlayGame4');
+      if (user.level >= 5) {
+        g4Card.classList.remove('locked');
+        g4Lock.textContent = '✅ Desbloqueado!';
+        g4Lock.style.color = 'var(--green)';
+        g4Btn.textContent = 'Jogar VIP';
+        document.getElementById('vipStatusLabel').textContent = 'Jogo 4 VIP Liberado!';
+      } else {
+        g4Card.classList.add('locked');
+        g4Lock.textContent = `🔒 Falta Nível 5 (Atual: ${user.level})`;
+        g4Lock.style.color = 'var(--red)';
+        g4Btn.textContent = 'Bloqueado (Nív. 5)';
+        document.getElementById('vipStatusLabel').textContent = 'Jogo 4 libera no Nível 5';
+      }
+
+      document.getElementById('myInviteCode').value = user.inviteCode || '';
+      document.getElementById('myInvitesCount').textContent = user.invitesCount || 0;
+      document.getElementById('myInvitesBonus').textContent = `$${(user.invitesCount || 0) * 10} USD`;
+
+      const wEl = document.getElementById('myWithdrawalsList');
+      if (!db.withdrawals.length) {
+        wEl.innerHTML = '<div style="font-size:12px;color:var(--muted);">Nenhum levantamento solicitado ainda.</div>';
+      } else {
+        wEl.innerHTML = db.withdrawals.map(w => {
+          const cls = w.status === 'approved' ? 'badge-approved' : w.status === 'rejected' ? 'badge-rejected' : 'badge-pending';
+          const label = w.status === 'approved' ? 'Aprovado' : w.status === 'rejected' ? 'Rejeitado' : 'Pendente';
+          return `<div class="list-item">
+            <div><b>$${formatMoney(w.amountUSD)} USD → ${escapeHTML(w.convertedAmount)}</b>
+              <div style="font-size:11px;color:var(--muted);">${escapeHTML(w.date)} • ${escapeHTML(w.destination)}</div>
+            </div><span class="badge ${cls}">${label}</span>
+          </div>`;
+        }).join('');
+      }
+
+      updateConverter();
+      previewWithdraw();
+      renderRanking('playerRankingList');
+    } catch (error) {
+      showToast('❌ Não foi possível atualizar a conta: ' + error.message);
     }
-
-    // Convite
-    document.getElementById('myInviteCode').value = user.inviteCode;
-    document.getElementById('myInvitesCount').textContent = user.invitesCount;
-    document.getElementById('myInvitesBonus').textContent = `$${user.invitesCount * 10} USD`;
-
-    // Meus Saques
-    const myW = db.withdrawals.filter(w => w.userId === user.id);
-    const wEl = document.getElementById('myWithdrawalsList');
-    if (myW.length === 0) {
-      wEl.innerHTML = '<div style="font-size:12px; color:var(--muted);">Nenhum saque solicitado ainda.</div>';
-    } else {
-      wEl.innerHTML = myW.map(w => {
-        const badgeClass = w.status === 'approved' ? 'badge-approved' : (w.status === 'rejected' ? 'badge-rejected' : 'badge-pending');
-        const statusLabel = w.status === 'approved' ? 'Aprovado' : (w.status === 'rejected' ? 'Rejeitado' : 'Pendente');
-        return `
-          <div class="list-item">
-            <div>
-              <b>$${w.amountUSD} USD → ${w.convertedAmount}</b>
-              <div style="font-size:11px; color:var(--muted);">${w.date} • ${w.destination}</div>
-            </div>
-            <span class="badge ${badgeClass}">${statusLabel}</span>
-          </div>
-        `;
-      }).join('');
-    }
-
-    updateConverter();
-    previewWithdraw();
-    renderRanking('playerRankingList');
   }
+
 
   function renderPasswordRecoveryList() {
     const db = loadDB();
     const q = (document.getElementById('admSearchUser').value || '').toLowerCase();
     const filtered = db.users.filter(u =>
-      u.username.toLowerCase().includes(q) || u.contact.toLowerCase().includes(q)
+      (u.username || '').toLowerCase().includes(q) ||
+      (u.contact || '').toLowerCase().includes(q)
     );
     const el = document.getElementById('admRecoveryList');
-    if (filtered.length === 0) {
-      el.innerHTML = '<div style="font-size:12px; color:var(--muted);">Nenhum jogador encontrado.</div>';
+    if (!filtered.length) {
+      el.innerHTML = '<div style="font-size:12px;color:var(--muted);">Nenhum jogador encontrado.</div>';
       return;
     }
     el.innerHTML = filtered.map(u => `
-      <div class="list-item" style="flex-direction:column; align-items:stretch;">
-        <div style="display:flex; justify-content:space-between; font-size:13px;">
-          <b>👤 ${u.username}</b>
-          <span style="color:var(--muted); font-size:11px;">Senha atual: <b style="color:var(--gold);">${u.password}</b></span>
-        </div>
-        <div style="font-size:11px; color:var(--muted); margin-bottom:6px;">Contacto: ${u.contact}</div>
-        <div style="display:flex; gap:6px;">
-          <input type="text" id="newPass_${u.id}" placeholder="Nova senha..." style="padding:7px; font-size:12px;" />
-          <button class="btn btn-blue btn-sm" onclick="recoverUserPassword('${u.id}')">Redefinir</button>
+      <div class="list-item" style="flex-direction:column;align-items:stretch;">
+        <div style="font-size:13px;"><b>👤 ${escapeHTML(u.username)}</b></div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Contacto: ${escapeHTML(u.contact || '—')}</div>
+        <div style="display:flex;gap:6px;">
+          <input type="password" id="newPass_${safeInlineId(u.id)}" placeholder="Nova senha (mín. 8 caracteres)..." style="padding:7px;font-size:12px;" />
+          <button class="btn btn-blue btn-sm" onclick="recoverUserPassword('${safeInlineId(u.id)}')">Redefinir</button>
         </div>
       </div>
     `).join('');
   }
 
-  function renderOwnerDashboard() {
-    const db = loadDB();
-    document.getElementById('admTotalPlayers').textContent = db.users.length;
-    const pending = db.withdrawals.filter(w => w.status === 'pending');
-    document.getElementById('admPendingCount').textContent = pending.length;
-    const totalBal = db.users.reduce((acc, u) => acc + u.balanceUSD, 0);
-    document.getElementById('admTotalBalance').textContent = '$' + Math.round(totalBal);
 
-    document.getElementById('admRateAOA').value = db.rates.AOA;
-    document.getElementById('admRateEUR').value = db.rates.EUR;
+  async function renderOwnerDashboard() {
+    try {
+      const data = await authApi('/api/owner/dashboard');
+      const db = loadDB();
 
-    // Lista de saques
-    const wEl = document.getElementById('admWithdrawalsList');
-    if (db.withdrawals.length === 0) {
-      wEl.innerHTML = '<div style="font-size:12px; color:var(--muted);">Sem pedidos de saque.</div>';
-    } else {
-      wEl.innerHTML = db.withdrawals.map(w => `
-        <div class="list-item" style="flex-direction:column; align-items:stretch;">
-          <div style="display:flex; justify-content:space-between;">
-            <b>${w.username} — $${w.amountUSD} USD</b>
-            <span class="badge ${w.status === 'approved' ? 'badge-approved' : (w.status === 'rejected' ? 'badge-rejected' : 'badge-pending')}">
-              ${w.status === 'approved' ? 'Aprovado' : (w.status === 'rejected' ? 'Rejeitado' : 'Pendente')}
-            </span>
-          </div>
-          <div style="font-size:12px; color:var(--green);">Recebe: ${w.convertedAmount} (${w.currency})</div>
-          <div style="font-size:11px; color:var(--muted); margin-bottom:6px;">Destino: ${w.destination} • ${w.date}</div>
-          ${w.status === 'pending' ? `
-            <div style="display:flex; gap:8px;">
-              <button class="btn btn-green btn-sm" style="flex:1;" onclick="approveWithdrawal('${w.id}')">✅ Aprovar</button>
-              <button class="btn btn-red btn-sm" style="flex:1;" onclick="rejectWithdrawal('${w.id}')">❌ Rejeitar</button>
+      db.users = (data.users || []).map(u => ({
+        id: String(u.id),
+        username: u.username,
+        contact: u.contact || '',
+        balanceUSD: Number(u.balance_usd),
+        xp: Number(u.xp),
+        level: Number(u.level),
+        inviteCode: u.invite_code || '',
+        invitesCount: Number(u.invites_count || 0)
+      }));
+      db.withdrawals = (data.withdrawals || []).map(w => ({
+        id: String(w.id),
+        userId: String(w.user_id),
+        username: w.username,
+        amountUSD: Number(w.amount_usd),
+        currency: w.currency,
+        convertedAmount: w.currency === 'AOA'
+          ? formatMoney(Number(w.converted_amount)) + ' Kz'
+          : w.currency === 'EUR'
+            ? '€' + formatMoney(Number(w.converted_amount))
+            : '$' + formatMoney(Number(w.converted_amount)) + ' USD',
+        destination: w.destination,
+        status: w.status,
+        date: new Date(w.created_at).toLocaleDateString('pt-PT')
+      }));
+      db.rates = data.rates || db.rates;
+      db.ranking = (data.ranking || []).map(u => ({
+        username: u.username,
+        balanceUSD: Number(u.balance_usd),
+        level: Number(u.level)
+      }));
+      saveDB(db);
+
+      document.getElementById('admTotalPlayers').textContent = data.overview.players;
+      document.getElementById('admPendingCount').textContent = data.overview.pending_withdrawals;
+      document.getElementById('admTotalBalance').textContent = '$' + formatMoney(Number(data.overview.total_balance));
+      document.getElementById('admRateAOA').value = db.rates.AOA;
+      document.getElementById('admRateEUR').value = db.rates.EUR;
+
+      const wEl = document.getElementById('admWithdrawalsList');
+      if (!db.withdrawals.length) {
+        wEl.innerHTML = '<div style="font-size:12px;color:var(--muted);">Sem pedidos de levantamento.</div>';
+      } else {
+        wEl.innerHTML = db.withdrawals.map(w => `
+          <div class="list-item" style="flex-direction:column;align-items:stretch;">
+            <div style="display:flex;justify-content:space-between;">
+              <b>${escapeHTML(w.username)} — $${formatMoney(w.amountUSD)} USD</b>
+              <span class="badge ${w.status === 'approved' ? 'badge-approved' : w.status === 'rejected' ? 'badge-rejected' : 'badge-pending'}">
+                ${w.status === 'approved' ? 'Aprovado' : w.status === 'rejected' ? 'Rejeitado' : 'Pendente'}
+              </span>
             </div>
-          ` : ''}
-        </div>
-      `).join('');
-    }
+            <div style="font-size:12px;color:var(--green);">Recebe: ${escapeHTML(w.convertedAmount)} (${escapeHTML(w.currency)})</div>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Destino: ${escapeHTML(w.destination)} • ${escapeHTML(w.date)}</div>
+            ${w.status === 'pending' ? `<div style="display:flex;gap:8px;">
+              <button class="btn btn-green btn-sm" style="flex:1;" onclick="approveWithdrawal('${safeInlineId(w.id)}')">✅ Aprovar</button>
+              <button class="btn btn-red btn-sm" style="flex:1;" onclick="rejectWithdrawal('${safeInlineId(w.id)}')">❌ Rejeitar</button>
+            </div>` : ''}
+          </div>
+        `).join('');
+      }
 
-    renderRanking('admRankingList');
-    renderPasswordRecoveryList();
+      renderRanking('admRankingList');
+      renderPasswordRecoveryList();
+    } catch (error) {
+      showToast('❌ Não foi possível carregar o painel: ' + error.message);
+    }
   }
 
   function renderApp() {

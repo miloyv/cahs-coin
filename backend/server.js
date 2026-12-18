@@ -95,16 +95,19 @@ async function setupDatabase() {
       ON CONFLICT (setting_key) DO NOTHING;
   `);
 
-  if (process.env.OWNER_USERNAME && process.env.OWNER_PASSWORD) {
+  if (process.env.OWNER_USERNAME) {
     const username = process.env.OWNER_USERNAME.trim().toLowerCase();
-    const hash = await bcrypt.hash(process.env.OWNER_PASSWORD, 12);
 
-    await pool.query(`
-      INSERT INTO cahs_users
-        (username, contact, password_hash, role, invite_code)
-      VALUES ($1, 'owner', $2, 'owner', $3)
-      ON CONFLICT (username) DO NOTHING
-    `, [username, hash, 'OWNER-' + username]);
+    const result = await pool.query(
+      `UPDATE cahs_users SET role = 'owner' WHERE username = $1`,
+      [username]
+    );
+
+    console.log(
+      result.rowCount
+        ? 'Conta de proprietário configurada.'
+        : 'AVISO: utilizador Owner não encontrado.'
+    );
   }
 }
 

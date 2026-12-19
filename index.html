@@ -983,7 +983,7 @@
     if (!destination)
       return showToast('Informe os dados da conta de destino!');
     if (paymentMethod === 'paypal' &&
-        !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(destination))
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(destination))
       return showToast('Informe um endereço de e-mail PayPal válido.');
 
     try {

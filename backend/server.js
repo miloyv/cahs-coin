@@ -444,6 +444,15 @@ async function paypalAccessToken() {
   });
 
   const data = await response.json().catch(() => ({}));
+
+  if (response.ok && data.access_token) {
+    const scopes = (data.scope || '').split(/\s+/);
+    console.log('PayPal OAuth diagnóstico:', {
+      appId: data.app_id || 'não informado',
+      payoutsScope: scopes.includes('https://uri.paypal.com/payments/payouts')
+    });
+  }
+
   if (!response.ok || !data.access_token) {
     throw new Error(data.error_description || data.message || 'Não foi possível autenticar no PayPal.');
   }

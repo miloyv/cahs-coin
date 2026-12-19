@@ -621,6 +621,16 @@ app.post('/api/withdrawals', requireAuth, async (req, res) => {
   }
 });
 
+app.get('/api/owner/paypal-oauth-check', requireAuth, requireOwner, async (req, res) => {
+  try {
+    await paypalAccessToken();
+    res.json({ ok: true, message: 'Autenticação OAuth PayPal concluída. Consulta os logs do Render.' });
+  } catch (error) {
+    console.error('PayPal OAuth check:', error.message);
+    res.status(502).json({ ok: false, error: 'Falha na autenticação OAuth PayPal.' });
+  }
+});
+
 app.get('/api/owner/dashboard', requireAuth, requireOwner, async (req, res) => {
   try {
     const [overview, users, withdrawals, ranking, self, rates] = await Promise.all([

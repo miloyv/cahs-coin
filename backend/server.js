@@ -83,7 +83,27 @@ async function setupDatabase() {
 
   await pool.query(`
     ALTER TABLE cahs_withdrawals
-      ADD COLUMN IF NOT EXISTS converted_amount NUMERIC(18,2);
+      ADD COLUMN IF NOT EXISTS converted_amount NUMERIC(18,2),
+      ADD COLUMN IF NOT EXISTS payment_method VARCHAR(20) NOT NULL DEFAULT 'manual',
+      ADD COLUMN IF NOT EXISTS paypal_email TEXT,
+      ADD COLUMN IF NOT EXISTS paypal_batch_id TEXT,
+      ADD COLUMN IF NOT EXISTS paypal_item_id TEXT,
+      ADD COLUMN IF NOT EXISTS paypal_sender_batch_id TEXT,
+      ADD COLUMN IF NOT EXISTS paypal_request_id TEXT,
+      ADD COLUMN IF NOT EXISTS paypal_item_status VARCHAR(30),
+      ADD COLUMN IF NOT EXISTS payment_error TEXT,
+      ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ;
+
+    ALTER TABLE cahs_withdrawals
+      ALTER COLUMN status TYPE VARCHAR(20);
+
+    CREATE UNIQUE INDEX IF NOT EXISTS cahs_withdrawals_paypal_batch_uidx
+      ON cahs_withdrawals (paypal_batch_id)
+      WHERE paypal_batch_id IS NOT NULL;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS cahs_withdrawals_paypal_sender_uidx
+      ON cahs_withdrawals (paypal_sender_batch_id)
+      WHERE paypal_sender_batch_id IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS cahs_settings (
       setting_key VARCHAR(50) PRIMARY KEY,
@@ -319,7 +339,8 @@ app.get('/api/player/dashboard', requireAuth, async (req, res) => {
       ),
       pool.query(
         `SELECT id, amount_usd, currency, destination, status,
-                converted_amount, created_at
+                converted_amount, payment_method, paypal_email,
+                paypal_item_status, created_at
          FROM cahs_withdrawals WHERE user_id = $1
          ORDER BY created_at DESC LIMIT 100`,
         [req.user.id]
@@ -400,13 +421,139 @@ app.post('/api/games/play', requireAuth, async (req, res) => {
   }
 });
 
+
+function paypalBaseUrl() {
+  return process.env.PAYPAL_MODE === 'sandbox'
+    ? 'https://api-m.sandbox.paypal.com'
+    : 'https://api-m.paypal.com';
+}
+
+async function paypalAccessToken() {
+  const id = process.env.PAYPAL_CLIENT_ID;
+  const secret = process.env.PAYPAL_CLIENT_SECRET;
+  if (!id || !secret) throw new Error('Credenciais PayPal não configuradas no servidor.');
+
+  const response = await fetch(`${paypalBaseUrl()}/v1/oauth2/token`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}`,
+      'Content-Type': 'application/x-www-form-urlencoded'
+    },
+    body: 'grant_type=client_credentials',
+    signal: AbortSignal.timeout(20000)
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.access_token) {
+    throw new Error(data.error_description || data.message || 'Não foi possível autenticar no PayPal.');
+  }
+  return data.access_token;
+}
+
+async function paypalRequest(path, options = {}) {
+  const token = await paypalAccessToken();
+  const response = await fetch(`${paypalBaseUrl()}${path}`, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    },
+    signal: AbortSignal.timeout(25000)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data.message || data.error_description || `PayPal respondeu HTTP ${response.status}.`);
+    error.paypalStatus = response.status;
+    throw error;
+  }
+  return data;
+}
+
+async function updatePaypalWithdrawal(withdrawal) {
+  if (!withdrawal.paypal_batch_id) {
+    const result = await paypalRequest('/v1/payments/payouts', {
+      method: 'POST',
+      headers: { 'PayPal-Request-Id': withdrawal.paypal_request_id },
+      body: JSON.stringify({
+        sender_batch_header: {
+          sender_batch_id: withdrawal.paypal_sender_batch_id,
+          email_subject: 'O seu levantamento CAHS COIN está a ser enviado'
+        },
+        items: [{
+          recipient_type: 'EMAIL',
+          amount: {
+            value: Number(withdrawal.amount_usd).toFixed(2),
+            currency: 'USD'
+          },
+          receiver: withdrawal.paypal_email,
+          note: `Levantamento CAHS COIN #${withdrawal.id}`,
+          sender_item_id: String(withdrawal.id)
+        }]
+      })
+    });
+
+    const batchId = result.batch_header?.payout_batch_id;
+    if (!batchId) throw new Error('PayPal não devolveu o identificador do lote. O pedido ficou em processamento para verificação.');
+
+    await pool.query(
+      `UPDATE cahs_withdrawals
+       SET paypal_batch_id = $1, paypal_item_status = $2
+       WHERE id = $3`,
+      [batchId, result.batch_header?.batch_status || 'PENDING', withdrawal.id]
+    );
+    withdrawal.paypal_batch_id = batchId;
+  }
+
+  const details = await paypalRequest(
+    `/v1/payments/payouts/${encodeURIComponent(withdrawal.paypal_batch_id)}?page=1&page_size=100`,
+    { method: 'GET' }
+  );
+
+  const items = details.items || [];
+  const item = items.find(x =>
+    String(x.payout_item?.sender_item_id || '') === String(withdrawal.id)
+  );
+  // Só o SUCCESS do item individual confirma o pagamento.
+  // Sem o item, manter processing, mesmo que o lote indique SUCCESS.
+  const itemStatus = item?.transaction_status || details.batch_header?.batch_status || 'PENDING';
+
+  let status = 'processing';
+  if (item?.transaction_status === 'SUCCESS') status = 'paid';
+  else if (
+    ['FAILED', 'BLOCKED', 'DENIED', 'CANCELED', 'RETURNED', 'REFUNDED', 'REVERSED'].includes(item?.transaction_status) ||
+    (!item && details.batch_header?.batch_status === 'DENIED')
+  ) status = 'failed';
+
+  await pool.query(
+    `UPDATE cahs_withdrawals
+     SET status = $1,
+         paypal_item_id = COALESCE($2, paypal_item_id),
+         paypal_item_status = $3,
+         paid_at = CASE WHEN $1 = 'paid' THEN COALESCE(paid_at, NOW()) ELSE paid_at END,
+         payment_error = CASE WHEN $1 = 'failed' THEN $3 ELSE NULL END
+     WHERE id = $4`,
+    [status, item?.payout_item_id || null, itemStatus, withdrawal.id]
+  );
+
+  return { status, paypalStatus: itemStatus, batchId: withdrawal.paypal_batch_id };
+}
+
 app.post('/api/withdrawals', requireAuth, async (req, res) => {
   if (!['player', 'owner'].includes(req.user.role))
     return res.status(403).json({ error: 'Apenas jogadores podem levantar.' });
 
   const amount = Number(req.body.amount);
   const currency = String(req.body.currency || '').toUpperCase();
+  const paymentMethod = String(req.body.paymentMethod || 'manual').toLowerCase();
   const destination = String(req.body.destination || '').trim();
+  const paypalEmail = paymentMethod === 'paypal' ? destination.toLowerCase() : null;
+
+  if (!['manual', 'paypal'].includes(paymentMethod))
+    return res.status(400).json({ error: 'Método de pagamento inválido.' });
+  if (paymentMethod === 'paypal' && (currency !== 'USD' ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(paypalEmail || '') || paypalEmail.length > 254))
+    return res.status(400).json({ error: 'Para PayPal, selecione USD e informe um e-mail válido.' });
 
   if (!Number.isFinite(amount) || amount < 10 || amount > 10000000)
     return res.status(400).json({ error: 'Valor de levantamento inválido.' });
@@ -441,11 +588,12 @@ app.post('/api/withdrawals', requireAuth, async (req, res) => {
 
     const inserted = await client.query(`
       INSERT INTO cahs_withdrawals
-        (user_id, amount_usd, currency, destination, converted_amount)
-      VALUES ($1, $2, $3, $4, $5)
+        (user_id, amount_usd, currency, destination, converted_amount,
+         payment_method, paypal_email)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
       RETURNING id, amount_usd, currency, destination, status,
-                converted_amount, created_at
-    `, [req.user.id, amount, currency, destination, converted]);
+                converted_amount, payment_method, paypal_email, created_at
+    `, [req.user.id, amount, currency, destination, converted, paymentMethod, paypalEmail]);
 
     await client.query(
       `INSERT INTO cahs_audit_logs (actor_id, action, details)
@@ -482,7 +630,8 @@ app.get('/api/owner/dashboard', requireAuth, requireOwner, async (req, res) => {
       pool.query(`
         SELECT w.id, w.user_id, u.username, w.amount_usd,
                w.currency, w.destination, w.status,
-               w.converted_amount, w.created_at
+               w.converted_amount, w.payment_method, w.paypal_email,
+               w.paypal_item_status, w.paypal_batch_id, w.created_at
         FROM cahs_withdrawals w
         JOIN cahs_users u ON u.id = w.user_id
         ORDER BY w.created_at DESC LIMIT 500
@@ -516,38 +665,106 @@ app.get('/api/owner/dashboard', requireAuth, requireOwner, async (req, res) => {
 
 app.post('/api/owner/withdrawals/:id/approve', requireAuth, requireOwner, async (req, res) => {
   const client = await pool.connect();
+  let withdrawal;
+
   try {
     await client.query('BEGIN');
     const found = await client.query(
-      'SELECT id, status FROM cahs_withdrawals WHERE id = $1 FOR UPDATE',
+      'SELECT * FROM cahs_withdrawals WHERE id = $1 FOR UPDATE',
       [req.params.id]
     );
+
     if (!found.rows.length) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Levantamento não encontrado.' });
     }
-    if (found.rows[0].status !== 'pending') {
-      await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'Este pedido já foi processado.' });
+
+    withdrawal = found.rows[0];
+
+    if (withdrawal.payment_method !== 'paypal') {
+      if (withdrawal.status !== 'pending') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'Este pedido já foi processado.' });
+      }
+      await client.query(
+        "UPDATE cahs_withdrawals SET status = 'approved' WHERE id = $1",
+        [withdrawal.id]
+      );
+      await client.query(
+        `INSERT INTO cahs_audit_logs (actor_id, action, details)
+         VALUES ($1, 'withdrawal_approved', $2::jsonb)`,
+        [req.user.id, JSON.stringify({ withdrawalId: withdrawal.id, manualPayment: true })]
+      );
+      await client.query('COMMIT');
+      return res.json({ ok: true, status: 'approved', message: 'Pedido aprovado. O pagamento continua manual.' });
     }
 
-    await client.query(
-      "UPDATE cahs_withdrawals SET status = 'approved' WHERE id = $1",
-      [req.params.id]
-    );
-    await client.query(
-      `INSERT INTO cahs_audit_logs (actor_id, action, details)
-       VALUES ($1, 'withdrawal_approved', $2::jsonb)`,
-      [req.user.id, JSON.stringify({ withdrawalId: req.params.id, manualPayment: true })]
-    );
+    if (withdrawal.status === 'paid') {
+      await client.query('ROLLBACK');
+      return res.json({ ok: true, status: 'paid', message: 'Este levantamento já foi pago.' });
+    }
+
+    if (!['pending', 'processing'].includes(withdrawal.status)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Este pedido não pode ser enviado neste estado.' });
+    }
+
+    if (!withdrawal.paypal_email) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Este pedido não tem e-mail PayPal.' });
+    }
+
+    if (withdrawal.status === 'pending') {
+      const senderBatchId = `CAHS-${withdrawal.id}-${randomBytes(10).toString('hex')}`;
+      const requestId = `CAHS-${withdrawal.id}-${randomBytes(10).toString('hex')}`;
+
+      const updated = await client.query(
+        `UPDATE cahs_withdrawals
+         SET status = 'processing',
+             paypal_sender_batch_id = $1,
+             paypal_request_id = $2
+         WHERE id = $3
+         RETURNING *`,
+        [senderBatchId, requestId, withdrawal.id]
+      );
+      withdrawal = updated.rows[0];
+    }
+
     await client.query('COMMIT');
-    res.json({ ok: true, message: 'Pedido aprovado. O pagamento continua manual.' });
   } catch (error) {
     await client.query('ROLLBACK');
-    console.error('Approve withdrawal:', error);
-    res.status(500).json({ error: 'Erro ao aprovar pedido.' });
+    console.error('Prepare PayPal payout:', error);
+    return res.status(500).json({ error: 'Não foi possível preparar o pagamento PayPal.' });
   } finally {
     client.release();
+  }
+
+  try {
+    const result = await updatePaypalWithdrawal(withdrawal);
+    await pool.query(
+      `INSERT INTO cahs_audit_logs (actor_id, action, details)
+       VALUES ($1, 'paypal_payout_checked', $2::jsonb)`,
+      [req.user.id, JSON.stringify({ withdrawalId: withdrawal.id, status: result.status, paypalStatus: result.paypalStatus })]
+    );
+
+    return res.status(result.status === 'paid' ? 200 : 202).json({
+      ok: true,
+      status: result.status,
+      paypalStatus: result.paypalStatus,
+      message: result.status === 'paid'
+        ? 'PayPal confirmou o pagamento.'
+        : result.status === 'failed'
+          ? 'PayPal indicou falha. O saldo permanece reservado; verifica antes de qualquer reembolso.'
+          : 'Transferência enviada ou em processamento. Verifica novamente o estado.'
+    });
+  } catch (error) {
+    console.error('PayPal payout:', error);
+    // Mantém processing e os mesmos identificadores para uma reconciliação segura.
+    return res.status(202).json({
+      ok: true,
+      status: 'processing',
+      message: 'Não foi possível confirmar a resposta do PayPal. O pedido permanece em processamento; não repitas com um novo identificador.'
+    });
   }
 });
 

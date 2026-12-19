@@ -556,6 +556,13 @@
           <input type="number" id="withdrawAmount" placeholder="Ex: 50" min="10" oninput="previewWithdraw()" />
         </div>
         <div class="form-group">
+          <label>Método de Recebimento</label>
+          <select id="withdrawMethod" onchange="changeWithdrawMethod()">
+            <option value="manual">Transferência / IBAN / Multicaixa Express</option>
+            <option value="paypal">PayPal (pagamento internacional)</option>
+          </select>
+        </div>
+        <div class="form-group">
           <label>Moeda de Recebimento</label>
           <select id="withdrawCurrency" onchange="previewWithdraw()">
             <option value="AOA">Kwanzas Angolanos (AO / AOA)</option>
@@ -567,7 +574,7 @@
           Você receberá: <b id="withdrawConvertedPreview" style="color:var(--green);">0 Kz</b>
         </div>
         <div class="form-group">
-          <label>Conta / IBAN / Multicaixa Express / PayPal</label>
+          <label id="withdrawDestLabel">Conta / IBAN / Multicaixa Express</label>
           <input type="text" id="withdrawDest" placeholder="Ex: AO06 0000... ou Telefone Express" />
         </div>
         <button class="btn btn-gold btn-full" onclick="requestWithdrawal()">Enviar Pedido de Saque</button>
@@ -930,6 +937,28 @@
     document.getElementById('ratesDisplay').textContent = `Câmbio atual: 1 USD = ${db.rates.AOA} Kz | 1 USD = €${db.rates.EUR}`;
   }
 
+  function changeWithdrawMethod() {
+    const method = document.getElementById('withdrawMethod').value;
+    const currency = document.getElementById('withdrawCurrency');
+    const destination = document.getElementById('withdrawDest');
+    const label = document.getElementById('withdrawDestLabel');
+
+    if (method === 'paypal') {
+      currency.value = 'USD';
+      currency.disabled = true;
+      label.textContent = 'E-mail da conta PayPal';
+      destination.type = 'email';
+      destination.placeholder = 'Ex: nome@email.com';
+    } else {
+      currency.disabled = false;
+      label.textContent = 'Conta / IBAN / Multicaixa Express';
+      destination.type = 'text';
+      destination.placeholder = 'Ex: AO06 0000... ou Telefone Express';
+    }
+
+    previewWithdraw();
+  }
+
   function previewWithdraw() {
     const db = loadDB();
     const usd = parseFloat(document.getElementById('withdrawAmount').value) || 0;
@@ -941,23 +970,30 @@
     document.getElementById('withdrawConvertedPreview').textContent = text;
   }
 
-
   async function requestWithdrawal() {
     const amount = Number(document.getElementById('withdrawAmount').value);
-    const currency = document.getElementById('withdrawCurrency').value;
+    const paymentMethod = document.getElementById('withdrawMethod').value;
+    const currency = paymentMethod === 'paypal'
+      ? 'USD'
+      : document.getElementById('withdrawCurrency').value;
     const destination = document.getElementById('withdrawDest').value.trim();
 
     if (!Number.isFinite(amount) || amount < 10)
       return showToast('Valor mínimo de levantamento é $10 USD.');
     if (!destination)
-      return showToast('Informe o IBAN, Express ou conta de destino!');
+      return showToast('Informe os dados da conta de destino!');
+    if (paymentMethod === 'paypal' &&
+        !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(destination))
+      return showToast('Informe um endereço de e-mail PayPal válido.');
 
     try {
-      await authApi('/api/withdrawals', { amount, currency, destination });
+      await authApi('/api/withdrawals', {
+        amount, currency, destination, paymentMethod
+      });
       document.getElementById('withdrawAmount').value = '';
       document.getElementById('withdrawDest').value = '';
       await renderPlayerDashboard();
-      showToast('✅ Pedido enviado para aprovação do proprietário!');
+      showToast('Pedido enviado para aprovação do proprietário!');
     } catch (error) {
       showToast('❌ ' + error.message);
     }
@@ -1004,9 +1040,11 @@
 
   async function approveWithdrawal(id) {
     try {
-      await authApi(`/api/owner/withdrawals/${encodeURIComponent(id)}/approve`, {});
+      const result = await authApi(
+        `/api/owner/withdrawals/${encodeURIComponent(id)}/approve`, {}
+      );
       await renderOwnerDashboard();
-      showToast('✅ Pedido aprovado. O pagamento continua manual.');
+      showToast(result.message || 'Estado do levantamento atualizado.');
     } catch (error) {
       showToast('❌ ' + error.message);
     }
@@ -1113,6 +1151,9 @@
             : '$' + formatMoney(Number(w.converted_amount)) + ' USD',
         destination: w.destination,
         status: w.status,
+        paymentMethod: w.payment_method || 'manual',
+        paypalEmail: w.paypal_email || '',
+        paypalStatus: w.paypal_item_status || '',
         date: new Date(w.created_at).toLocaleDateString('pt-PT')
       }));
       db.ranking = (data.ranking || []).map(u => ({
@@ -1155,12 +1196,31 @@
         wEl.innerHTML = '<div style="font-size:12px;color:var(--muted);">Nenhum levantamento solicitado ainda.</div>';
       } else {
         wEl.innerHTML = db.withdrawals.map(w => {
-          const cls = w.status === 'approved' ? 'badge-approved' : w.status === 'rejected' ? 'badge-rejected' : 'badge-pending';
-          const label = w.status === 'approved' ? 'Aprovado' : w.status === 'rejected' ? 'Rejeitado' : 'Pendente';
+          const labels = {
+            pending: 'Pendente',
+            processing: 'A processar no PayPal',
+            paid: 'Pago',
+            failed: 'Falha no PayPal — contactar suporte',
+            approved: 'Aprovado manualmente',
+            rejected: 'Rejeitado'
+          };
+          const cls = ['paid', 'approved'].includes(w.status)
+            ? 'badge-approved'
+            : ['failed', 'rejected'].includes(w.status)
+              ? 'badge-rejected'
+              : 'badge-pending';
+          const method = w.paymentMethod === 'paypal' ? 'PayPal' : 'Transferência manual';
+          const destination = w.paymentMethod === 'paypal'
+            ? (w.paypalEmail || w.destination)
+            : w.destination;
           return `<div class="list-item">
             <div><b>$${formatMoney(w.amountUSD)} USD → ${escapeHTML(w.convertedAmount)}</b>
-              <div style="font-size:11px;color:var(--muted);">${escapeHTML(w.date)} • ${escapeHTML(w.destination)}</div>
-            </div><span class="badge ${cls}">${label}</span>
+              <div style="font-size:11px;color:var(--muted);">${escapeHTML(method)} • ${escapeHTML(w.date)}</div>
+              <div style="font-size:11px;color:var(--muted);">${escapeHTML(destination || '')}</div>
+              ${w.paymentMethod === 'paypal' && w.paypalStatus
+                ? `<div style="font-size:11px;color:var(--muted);">Estado PayPal: ${escapeHTML(w.paypalStatus)}</div>`
+                : ''}
+            </div><span class="badge ${cls}">${labels[w.status] || 'Em análise'}</span>
           </div>`;
         }).join('');
       }
@@ -1227,6 +1287,9 @@
             : '$' + formatMoney(Number(w.converted_amount)) + ' USD',
         destination: w.destination,
         status: w.status,
+        paymentMethod: w.payment_method || 'manual',
+        paypalEmail: w.paypal_email || '',
+        paypalStatus: w.paypal_item_status || '',
         date: new Date(w.created_at).toLocaleDateString('pt-PT')
       }));
       db.rates = data.rates || db.rates;
@@ -1254,22 +1317,43 @@
       if (!db.withdrawals.length) {
         wEl.innerHTML = '<div style="font-size:12px;color:var(--muted);">Sem pedidos de levantamento.</div>';
       } else {
-        wEl.innerHTML = db.withdrawals.map(w => `
-          <div class="list-item" style="flex-direction:column;align-items:stretch;">
-            <div style="display:flex;justify-content:space-between;">
-              <b>${escapeHTML(w.username)} — $${formatMoney(w.amountUSD)} USD</b>
-              <span class="badge ${w.status === 'approved' ? 'badge-approved' : w.status === 'rejected' ? 'badge-rejected' : 'badge-pending'}">
-                ${w.status === 'approved' ? 'Aprovado' : w.status === 'rejected' ? 'Rejeitado' : 'Pendente'}
-              </span>
+        wEl.innerHTML = db.withdrawals.map(w => {
+          const labels = {
+            pending: 'Pendente',
+            processing: 'A processar no PayPal',
+            paid: 'Pago',
+            failed: 'Falha no PayPal — verificar',
+            approved: 'Aprovado manualmente',
+            rejected: 'Rejeitado'
+          };
+          const cls = ['paid', 'approved'].includes(w.status)
+            ? 'badge-approved'
+            : ['failed', 'rejected'].includes(w.status)
+              ? 'badge-rejected'
+              : 'badge-pending';
+          const isPaypal = w.paymentMethod === 'paypal';
+          return `
+            <div class="list-item" style="flex-direction:column;align-items:stretch;">
+              <div style="display:flex;justify-content:space-between;gap:8px;">
+                <b>${escapeHTML(w.username)} — $${formatMoney(w.amountUSD)} USD</b>
+                <span class="badge ${cls}">${labels[w.status] || 'Em análise'}</span>
+              </div>
+              <div style="font-size:12px;color:var(--green);">Recebe: ${escapeHTML(w.convertedAmount)} (${escapeHTML(w.currency)})</div>
+              <div style="font-size:11px;color:var(--muted);">Método: ${isPaypal ? 'PayPal' : 'Transferência manual'}</div>
+              <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Destino: ${escapeHTML(isPaypal ? (w.paypalEmail || w.destination) : w.destination)} • ${escapeHTML(w.date)}</div>
+              ${isPaypal && w.paypalStatus
+                ? `<div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Estado PayPal: ${escapeHTML(w.paypalStatus)}</div>`
+                : ''}
+              ${w.status === 'pending' ? `<div style="display:flex;gap:8px;">
+                <button class="btn btn-green btn-sm" style="flex:1;" onclick="approveWithdrawal('${safeInlineId(w.id)}')">${isPaypal ? 'Enviar pelo PayPal' : 'Aprovar'}</button>
+                <button class="btn btn-red btn-sm" style="flex:1;" onclick="rejectWithdrawal('${safeInlineId(w.id)}')">Rejeitar</button>
+              </div>` : ''}
+              ${isPaypal && w.status === 'processing' ? `
+                <button class="btn btn-gold btn-sm" onclick="approveWithdrawal('${safeInlineId(w.id)}')">Verificar estado no PayPal</button>
+              ` : ''}
             </div>
-            <div style="font-size:12px;color:var(--green);">Recebe: ${escapeHTML(w.convertedAmount)} (${escapeHTML(w.currency)})</div>
-            <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Destino: ${escapeHTML(w.destination)} • ${escapeHTML(w.date)}</div>
-            ${w.status === 'pending' ? `<div style="display:flex;gap:8px;">
-              <button class="btn btn-green btn-sm" style="flex:1;" onclick="approveWithdrawal('${safeInlineId(w.id)}')">✅ Aprovar</button>
-              <button class="btn btn-red btn-sm" style="flex:1;" onclick="rejectWithdrawal('${safeInlineId(w.id)}')">❌ Rejeitar</button>
-            </div>` : ''}
-          </div>
-        `).join('');
+          `;
+        }).join('');
       }
 
       renderRanking('admRankingList');

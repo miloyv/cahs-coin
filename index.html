@@ -560,6 +560,7 @@
           <select id="withdrawMethod" onchange="changeWithdrawMethod()">
             <option value="manual">Transferência / IBAN / Multicaixa Express</option>
             <option value="paypal">PayPal (pagamento internacional)</option>
+            <option value="usdttrc20">USDT (TRC20 - Bybit / Binance)</option>
           </select>
         </div>
         <div class="form-group">
@@ -949,6 +950,12 @@
       label.textContent = 'E-mail da conta PayPal';
       destination.type = 'email';
       destination.placeholder = 'Ex: nome@email.com';
+    } else if (method === 'usdttrc20') {
+      currency.value = 'USD';
+      currency.disabled = true;
+      label.textContent = 'Endereço USDT na rede TRON (TRC20)';
+      destination.type = 'text';
+      destination.placeholder = 'Carteira TRON começada por T...';
     } else {
       currency.disabled = false;
       label.textContent = 'Conta / IBAN / Multicaixa Express';
@@ -964,7 +971,10 @@
     const usd = parseFloat(document.getElementById('withdrawAmount').value) || 0;
     const curr = document.getElementById('withdrawCurrency').value;
     let text = '';
-    if (curr === 'AOA') text = formatMoney(usd * db.rates.AOA) + ' Kz (AO)';
+    const method = document.getElementById('withdrawMethod').value;
+    if (method === 'usdttrc20') {
+      text = formatMoney(usd * 0.5) + ' USDT (taxa 50% incluída)';
+    } else if (curr === 'AOA') text = formatMoney(usd * db.rates.AOA) + ' Kz (AO)';
     else if (curr === 'EUR') text = '€' + formatMoney(usd * db.rates.EUR) + ' EUR';
     else text = '$' + formatMoney(usd) + ' USD';
     document.getElementById('withdrawConvertedPreview').textContent = text;
@@ -985,6 +995,9 @@
     if (paymentMethod === 'paypal' &&
         !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(destination))
       return showToast('Informe um endereço de e-mail PayPal válido.');
+    if (paymentMethod === 'usdttrc20' &&
+        (currency !== 'USD' || !/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(destination)))
+      return showToast('Informe uma carteira USDT TRC20 válida (endereço iniciado por T).');
 
     try {
       await authApi('/api/withdrawals', {
@@ -1050,6 +1063,27 @@
     }
   }
 
+
+  async function markUsdtPaid(id) {
+    const txid = prompt('Introduza o TXID da transferência USDT confirmada na rede TRON:');
+    if (txid === null) return;
+    const cleanTxid = txid.trim();
+    if (!/^[a-fA-F0-9]{64}$/.test(cleanTxid)) {
+      return showToast('❌ TXID inválido. Deve conter 64 caracteres hexadecimais.');
+    }
+    if (!confirm('Confirma que esta transferência USDT foi concluída na rede TRON?')) return;
+
+    try {
+      const result = await authApi(
+        `/api/owner/withdrawals/${encodeURIComponent(id)}/mark-usdt-paid`,
+        { txid: cleanTxid }
+      );
+      await renderOwnerDashboard();
+      showToast(result.message || 'Pagamento registado.');
+    } catch (error) {
+      showToast('❌ ' + error.message);
+    }
+  }
 
   async function rejectWithdrawal(id) {
     try {
@@ -1152,6 +1186,9 @@
         destination: w.destination,
         status: w.status,
         paymentMethod: w.payment_method || 'manual',
+        feeUSD: Number(w.fee_usd || 0),
+        payoutUSD: Number(w.payout_amount_usd || 0),
+        usdtTxid: w.usdt_txid || '',
         paypalEmail: w.paypal_email || '',
         paypalStatus: w.paypal_item_status || '',
         date: new Date(w.created_at).toLocaleDateString('pt-PT')
@@ -1201,7 +1238,7 @@
             processing: 'A processar no PayPal',
             paid: 'Pago',
             failed: 'Falha no PayPal — contactar suporte',
-            approved: 'Aprovado manualmente',
+            approved: 'Aprovado — aguarda envio',
             rejected: 'Rejeitado'
           };
           const cls = ['paid', 'approved'].includes(w.status)
@@ -1209,13 +1246,16 @@
             : ['failed', 'rejected'].includes(w.status)
               ? 'badge-rejected'
               : 'badge-pending';
-          const method = w.paymentMethod === 'paypal' ? 'PayPal' : 'Transferência manual';
+          const method = w.paymentMethod === 'paypal' ? 'PayPal' : w.paymentMethod === 'usdttrc20' ? 'USDT TRC20' : 'Transferência manual';
           const destination = w.paymentMethod === 'paypal'
             ? (w.paypalEmail || w.destination)
             : w.destination;
           return `<div class="list-item">
             <div><b>$${formatMoney(w.amountUSD)} USD → ${escapeHTML(w.convertedAmount)}</b>
               <div style="font-size:11px;color:var(--muted);">${escapeHTML(method)} • ${escapeHTML(w.date)}</div>
+              ${w.paymentMethod === 'usdttrc20'
+                ? `<div style="font-size:12px;color:var(--green);">Receberá: ${formatMoney(w.payoutUSD)} USDT • Taxa: ${formatMoney(w.feeUSD)} USD (50%)</div>`
+                : ''}
               <div style="font-size:11px;color:var(--muted);">${escapeHTML(destination || '')}</div>
               ${w.paymentMethod === 'paypal' && w.paypalStatus
                 ? `<div style="font-size:11px;color:var(--muted);">Estado PayPal: ${escapeHTML(w.paypalStatus)}</div>`
@@ -1288,6 +1328,9 @@
         destination: w.destination,
         status: w.status,
         paymentMethod: w.payment_method || 'manual',
+        feeUSD: Number(w.fee_usd || 0),
+        payoutUSD: Number(w.payout_amount_usd || 0),
+        usdtTxid: w.usdt_txid || '',
         paypalEmail: w.paypal_email || '',
         paypalStatus: w.paypal_item_status || '',
         date: new Date(w.created_at).toLocaleDateString('pt-PT')
@@ -1323,7 +1366,7 @@
             processing: 'A processar no PayPal',
             paid: 'Pago',
             failed: 'Falha no PayPal — verificar',
-            approved: 'Aprovado manualmente',
+            approved: 'Aprovado — aguarda envio',
             rejected: 'Rejeitado'
           };
           const cls = ['paid', 'approved'].includes(w.status)
@@ -1332,24 +1375,33 @@
               ? 'badge-rejected'
               : 'badge-pending';
           const isPaypal = w.paymentMethod === 'paypal';
+          const isUsdt = w.paymentMethod === 'usdttrc20';
           return `
             <div class="list-item" style="flex-direction:column;align-items:stretch;">
               <div style="display:flex;justify-content:space-between;gap:8px;">
                 <b>${escapeHTML(w.username)} — $${formatMoney(w.amountUSD)} USD</b>
                 <span class="badge ${cls}">${labels[w.status] || 'Em análise'}</span>
               </div>
-              <div style="font-size:12px;color:var(--green);">Recebe: ${escapeHTML(w.convertedAmount)} (${escapeHTML(w.currency)})</div>
-              <div style="font-size:11px;color:var(--muted);">Método: ${isPaypal ? 'PayPal' : 'Transferência manual'}</div>
+              ${isUsdt
+                ? `<div style="font-size:12px;color:var(--green);">A enviar: ${formatMoney(w.payoutUSD)} USDT • Taxa: ${formatMoney(w.feeUSD)} USD (50%)</div>`
+                : `<div style="font-size:12px;color:var(--green);">Recebe: ${escapeHTML(w.convertedAmount)} (${escapeHTML(w.currency)})</div>`}
+              <div style="font-size:11px;color:var(--muted);">Método: ${isPaypal ? 'PayPal' : isUsdt ? 'USDT TRC20' : 'Transferência manual'}</div>
               <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Destino: ${escapeHTML(isPaypal ? (w.paypalEmail || w.destination) : w.destination)} • ${escapeHTML(w.date)}</div>
               ${isPaypal && w.paypalStatus
                 ? `<div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Estado PayPal: ${escapeHTML(w.paypalStatus)}</div>`
                 : ''}
               ${w.status === 'pending' ? `<div style="display:flex;gap:8px;">
-                <button class="btn btn-green btn-sm" style="flex:1;" onclick="approveWithdrawal('${safeInlineId(w.id)}')">${isPaypal ? 'Enviar pelo PayPal' : 'Aprovar'}</button>
+                <button class="btn btn-green btn-sm" style="flex:1;" onclick="approveWithdrawal('${safeInlineId(w.id)}')">${isPaypal ? 'Enviar pelo PayPal' : 'Aprovar pedido'}</button>
                 <button class="btn btn-red btn-sm" style="flex:1;" onclick="rejectWithdrawal('${safeInlineId(w.id)}')">Rejeitar</button>
               </div>` : ''}
               ${isPaypal && w.status === 'processing' ? `
                 <button class="btn btn-gold btn-sm" onclick="approveWithdrawal('${safeInlineId(w.id)}')">Verificar estado no PayPal</button>
+              ` : ''}
+              ${isUsdt && w.status === 'approved' ? `
+                <button class="btn btn-green btn-sm" onclick="markUsdtPaid('${safeInlineId(w.id)}')">Marcar como pago — inserir TXID</button>
+              ` : ''}
+              ${isUsdt && w.status === 'paid' && w.usdtTxid ? `
+                <div style="font-size:11px;color:var(--muted);word-break:break-all;">TXID: ${escapeHTML(w.usdtTxid)}</div>
               ` : ''}
             </div>
           `;

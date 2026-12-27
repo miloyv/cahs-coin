@@ -92,7 +92,10 @@ async function setupDatabase() {
       ADD COLUMN IF NOT EXISTS paypal_request_id TEXT,
       ADD COLUMN IF NOT EXISTS paypal_item_status VARCHAR(30),
       ADD COLUMN IF NOT EXISTS payment_error TEXT,
-      ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ;
+      ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS fee_usd NUMERIC(14,2) NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS payout_amount_usd NUMERIC(14,2),
+      ADD COLUMN IF NOT EXISTS usdt_txid TEXT;
 
     ALTER TABLE cahs_withdrawals
       ALTER COLUMN status TYPE VARCHAR(20);
@@ -340,7 +343,7 @@ app.get('/api/player/dashboard', requireAuth, async (req, res) => {
       pool.query(
         `SELECT id, amount_usd, currency, destination, status,
                 converted_amount, payment_method, paypal_email,
-                paypal_item_status, created_at
+                paypal_item_status, fee_usd, payout_amount_usd, created_at
          FROM cahs_withdrawals WHERE user_id = $1
          ORDER BY created_at DESC LIMIT 100`,
         [req.user.id]
@@ -558,8 +561,11 @@ app.post('/api/withdrawals', requireAuth, async (req, res) => {
   const destination = String(req.body.destination || '').trim();
   const paypalEmail = paymentMethod === 'paypal' ? destination.toLowerCase() : null;
 
-  if (!['manual', 'paypal'].includes(paymentMethod))
+  if (!['manual', 'paypal', 'usdttrc20'].includes(paymentMethod))
     return res.status(400).json({ error: 'Método de pagamento inválido.' });
+  if (paymentMethod === 'usdttrc20' &&
+      (currency !== 'USD' || !/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(destination)))
+    return res.status(400).json({ error: 'Informe uma carteira USDT válida da rede TRON (TRC20) e selecione USD.' });
   if (paymentMethod === 'paypal' && (currency !== 'USD' ||
       !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(paypalEmail || '') || paypalEmail.length > 254))
     return res.status(400).json({ error: 'Para PayPal, selecione USD e informe um e-mail válido.' });
@@ -595,14 +601,21 @@ app.post('/api/withdrawals', requireAuth, async (req, res) => {
       [req.user.id, amount]
     );
 
+    const feeUsd = paymentMethod === 'usdttrc20'
+      ? Math.round(amount * 50) / 100
+      : 0;
+    const payoutAmountUsd = Math.round((amount - feeUsd) * 100) / 100;
+
     const inserted = await client.query(`
       INSERT INTO cahs_withdrawals
         (user_id, amount_usd, currency, destination, converted_amount,
-         payment_method, paypal_email)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
+         payment_method, paypal_email, fee_usd, payout_amount_usd)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
       RETURNING id, amount_usd, currency, destination, status,
-                converted_amount, payment_method, paypal_email, created_at
-    `, [req.user.id, amount, currency, destination, converted, paymentMethod, paypalEmail]);
+                converted_amount, payment_method, paypal_email,
+                fee_usd, payout_amount_usd, created_at
+    `, [req.user.id, amount, currency, destination, converted,
+        paymentMethod, paypalEmail, feeUsd, payoutAmountUsd]);
 
     await client.query(
       `INSERT INTO cahs_audit_logs (actor_id, action, details)
@@ -650,7 +663,8 @@ app.get('/api/owner/dashboard', requireAuth, requireOwner, async (req, res) => {
         SELECT w.id, w.user_id, u.username, w.amount_usd,
                w.currency, w.destination, w.status,
                w.converted_amount, w.payment_method, w.paypal_email,
-               w.paypal_item_status, w.paypal_batch_id, w.created_at
+               w.paypal_item_status, w.paypal_batch_id,
+               w.fee_usd, w.payout_amount_usd, w.usdt_txid, w.created_at
         FROM cahs_withdrawals w
         JOIN cahs_users u ON u.id = w.user_id
         ORDER BY w.created_at DESC LIMIT 500
@@ -715,7 +729,10 @@ app.post('/api/owner/withdrawals/:id/approve', requireAuth, requireOwner, async 
         [req.user.id, JSON.stringify({ withdrawalId: withdrawal.id, manualPayment: true })]
       );
       await client.query('COMMIT');
-      return res.json({ ok: true, status: 'approved', message: 'Pedido aprovado. O pagamento continua manual.' });
+      const message = withdrawal.payment_method === 'usdttrc20'
+        ? 'Pedido USDT aprovado. Aguarda transferência manual; ainda não foi pago.'
+        : 'Pedido aprovado. O pagamento continua manual.';
+      return res.json({ ok: true, status: 'approved', message });
     }
 
     if (withdrawal.status === 'paid') {
@@ -784,6 +801,53 @@ app.post('/api/owner/withdrawals/:id/approve', requireAuth, requireOwner, async 
       status: 'processing',
       message: 'Não foi possível confirmar a resposta do PayPal. O pedido permanece em processamento; não repitas com um novo identificador.'
     });
+  }
+});
+
+
+app.post('/api/owner/withdrawals/:id/mark-usdt-paid', requireAuth, requireOwner, async (req, res) => {
+  const txid = String(req.body.txid || '').trim();
+  if (!/^[a-fA-F0-9]{64}$/.test(txid)) {
+    return res.status(400).json({ error: 'TXID inválido. Informe o identificador de 64 caracteres da rede TRON.' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const found = await client.query(
+      'SELECT id, status, payment_method FROM cahs_withdrawals WHERE id = $1 FOR UPDATE',
+      [req.params.id]
+    );
+
+    if (!found.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Levantamento não encontrado.' });
+    }
+
+    const w = found.rows[0];
+    if (w.payment_method !== 'usdttrc20' || w.status !== 'approved') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Só é possível marcar como pago um pedido USDT aprovado.' });
+    }
+
+    await client.query(
+      "UPDATE cahs_withdrawals SET status = 'paid', usdt_txid = $1, paid_at = NOW() WHERE id = $2",
+      [txid, w.id]
+    );
+    await client.query(
+      `INSERT INTO cahs_audit_logs (actor_id, action, details)
+       VALUES ($1, 'usdt_withdrawal_paid', $2::jsonb)`,
+      [req.user.id, JSON.stringify({ withdrawalId: w.id, txid })]
+    );
+
+    await client.query('COMMIT');
+    return res.json({ ok: true, status: 'paid', message: 'Pagamento USDT registado com TXID.' });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Mark USDT paid:', error);
+    return res.status(500).json({ error: 'Não foi possível registar o pagamento USDT.' });
+  } finally {
+    client.release();
   }
 });
 

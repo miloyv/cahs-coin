@@ -1064,6 +1064,20 @@
   }
 
 
+  async function checkApironePayment(id) {
+    try {
+      const result = await authApi(
+        `/api/owner/withdrawals/${encodeURIComponent(id)}/check-apirone`,
+        {}
+      );
+      await renderOwnerDashboard();
+      showToast(result.message || 'Estado Apirone atualizado.');
+    } catch (error) {
+      showToast('❌ ' + error.message);
+    }
+  }
+
+
   async function markUsdtPaid(id) {
     const txid = prompt('Introduza o TXID da transferência USDT confirmada na rede TRON:');
     if (txid === null) return;
@@ -1397,8 +1411,11 @@
               ${isPaypal && w.status === 'processing' ? `
                 <button class="btn btn-gold btn-sm" onclick="approveWithdrawal('${safeInlineId(w.id)}')">Verificar estado no PayPal</button>
               ` : ''}
-              ${isUsdt && w.status === 'approved' ? `
-                <button class="btn btn-green btn-sm" onclick="markUsdtPaid('${safeInlineId(w.id)}')">Marcar como pago — inserir TXID</button>
+              ${isUsdt && w.status === 'processing' ? `
+                <button class="btn btn-gold btn-sm" onclick="checkApironePayment('${safeInlineId(w.id)}')">Verificar pagamento na Apirone</button>
+              ` : ''}
+              ${isUsdt && w.status === 'approved' && !w.apironePaymentId ? `
+                <button class="btn btn-green btn-sm" onclick="markUsdtPaid('${safeInlineId(w.id)}')">Marcar pagamento manual como pago</button>
               ` : ''}
               ${isUsdt && w.status === 'paid' && w.usdtTxid ? `
                 <div style="font-size:11px;color:var(--muted);word-break:break-all;">TXID: ${escapeHTML(w.usdtTxid)}</div>

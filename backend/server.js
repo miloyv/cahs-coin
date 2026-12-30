@@ -95,7 +95,8 @@ async function setupDatabase() {
       ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ,
       ADD COLUMN IF NOT EXISTS fee_usd NUMERIC(14,2) NOT NULL DEFAULT 0,
       ADD COLUMN IF NOT EXISTS payout_amount_usd NUMERIC(14,2),
-      ADD COLUMN IF NOT EXISTS usdt_txid TEXT;
+      ADD COLUMN IF NOT EXISTS usdt_txid TEXT,
+      ADD COLUMN IF NOT EXISTS apirone_payment_id TEXT;
 
     ALTER TABLE cahs_withdrawals
       ALTER COLUMN status TYPE VARCHAR(20);
@@ -664,7 +665,7 @@ app.get('/api/owner/dashboard', requireAuth, requireOwner, async (req, res) => {
                w.currency, w.destination, w.status,
                w.converted_amount, w.payment_method, w.paypal_email,
                w.paypal_item_status, w.paypal_batch_id,
-               w.fee_usd, w.payout_amount_usd, w.usdt_txid, w.created_at
+               w.fee_usd, w.payout_amount_usd, w.usdt_txid, w.apirone_payment_id, w.created_at
         FROM cahs_withdrawals w
         JOIN cahs_users u ON u.id = w.user_id
         ORDER BY w.created_at DESC LIMIT 500
@@ -696,12 +697,158 @@ app.get('/api/owner/dashboard', requireAuth, requireOwner, async (req, res) => {
   }
 });
 
+
+
+async function apironeAccessToken() {
+  const account = process.env.APIRONE_ACCOUNT_ID;
+  const transferKey = process.env.APIRONE_TRANSFER_KEY;
+
+  if (!account || !transferKey) {
+    throw new Error('Credenciais da Apirone não configuradas.');
+  }
+
+  const response = await fetch('https://apirone.com/api/v2/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ login: account, password: transferKey }),
+    signal: AbortSignal.timeout(20000)
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok || !data['access-token']) {
+    throw new Error(data.message || 'Falha na autenticação Apirone.');
+  }
+
+  return data['access-token'];
+}
+
+async function apironeTransfer(withdrawal) {
+  const account = process.env.APIRONE_ACCOUNT_ID;
+  const transferKey = process.env.APIRONE_TRANSFER_KEY;
+
+  if (!account || !transferKey) {
+    throw new Error('Credenciais da Apirone não configuradas.');
+  }
+
+  const address = String(withdrawal.destination || '').trim();
+  const amount = Number(withdrawal.payout_amount_usd);
+
+  if (!/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address)) {
+    throw new Error('Endereço TRC20 inválido.');
+  }
+
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Montante USDT inválido.');
+  }
+
+  const token = await apironeAccessToken();
+  const amountText = amount.toFixed(6);
+  const base = `https://apirone.com/api/v2/accounts/${encodeURIComponent(account)}/transfer`;
+
+  const params = new URLSearchParams({
+    currency: 'usdt@trx',
+    destinations: `${address}:${amountText}`,
+    fee: 'normal',
+    'subtract-fee-from-amount': 'false'
+  });
+
+  const estimateResponse = await fetch(`${base}?${params}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(20000)
+  });
+
+  const estimate = await estimateResponse.json().catch(() => ({}));
+
+  if (!estimateResponse.ok) {
+    const error = new Error(
+      estimate.message || `Falha na estimativa Apirone (HTTP ${estimateResponse.status}).`
+    );
+    error.beforeTransfer = true;
+    throw error;
+  }
+
+  const balanceUrl = new URL(
+    `https://apirone.com/api/v2/accounts/${encodeURIComponent(account)}/balance`
+  );
+  balanceUrl.searchParams.set('currency', 'usdt@trx');
+
+  const balanceResponse = await fetch(balanceUrl, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(20000)
+  });
+
+  const balanceData = await balanceResponse.json().catch(() => ({}));
+  const balanceItem = Array.isArray(balanceData.balance)
+    ? balanceData.balance.find(item => item.currency === 'usdt@trx')
+    : null;
+
+  const available = Number(balanceItem?.available);
+  const required = Number(estimate.total);
+
+  if (
+    !balanceResponse.ok ||
+    !Number.isFinite(available) ||
+    !Number.isFinite(required)
+  ) {
+    const error = new Error('Não foi possível verificar o saldo USDT da Apirone.');
+    error.beforeTransfer = true;
+    throw error;
+  }
+
+  if (available < required) {
+    const error = new Error('Saldo USDT insuficiente na Apirone para pagar o levantamento e as taxas.');
+    error.beforeTransfer = true;
+    throw error;
+  }
+
+  const response = await fetch(base, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      'transfer-key': transferKey,
+      currency: 'usdt@trx',
+      destinations: [{ address, amount: amountText }],
+      fee: 'normal',
+      'subtract-fee-from-amount': false
+    }),
+    signal: AbortSignal.timeout(30000)
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    const error = new Error(
+      data.message || `Apirone respondeu HTTP ${response.status}.`
+    );
+    throw error;
+  }
+
+  if (!data.id) {
+    throw new Error('Apirone não devolveu o identificador do pagamento.');
+  }
+
+  const tx = Array.isArray(data.txs) ? data.txs[0] : null;
+  const txid = typeof tx === 'string' ? tx : (tx?.txid || tx?.hash || null);
+
+  return {
+    paymentId: String(data.id),
+    txid,
+    response: data,
+    estimate
+  };
+}
+
+
 app.post('/api/owner/withdrawals/:id/approve', requireAuth, requireOwner, async (req, res) => {
   const client = await pool.connect();
   let withdrawal;
+  let sendUsdt = false;
 
   try {
     await client.query('BEGIN');
+
     const found = await client.query(
       'SELECT * FROM cahs_withdrawals WHERE id = $1 FOR UPDATE',
       [req.params.id]
@@ -714,73 +861,185 @@ app.post('/api/owner/withdrawals/:id/approve', requireAuth, requireOwner, async 
 
     withdrawal = found.rows[0];
 
-    if (withdrawal.payment_method !== 'paypal') {
-      if (withdrawal.status !== 'pending') {
-        await client.query('ROLLBACK');
-        return res.status(409).json({ error: 'Este pedido já foi processado.' });
-      }
-      await client.query(
-        "UPDATE cahs_withdrawals SET status = 'approved' WHERE id = $1",
-        [withdrawal.id]
-      );
-      await client.query(
-        `INSERT INTO cahs_audit_logs (actor_id, action, details)
-         VALUES ($1, 'withdrawal_approved', $2::jsonb)`,
-        [req.user.id, JSON.stringify({ withdrawalId: withdrawal.id, manualPayment: true })]
-      );
-      await client.query('COMMIT');
-      const message = withdrawal.payment_method === 'usdttrc20'
-        ? 'Pedido USDT aprovado. Aguarda transferência manual; ainda não foi pago.'
-        : 'Pedido aprovado. O pagamento continua manual.';
-      return res.json({ ok: true, status: 'approved', message });
-    }
-
     if (withdrawal.status === 'paid') {
       await client.query('ROLLBACK');
       return res.json({ ok: true, status: 'paid', message: 'Este levantamento já foi pago.' });
     }
 
-    if (!['pending', 'processing'].includes(withdrawal.status)) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'Este pedido não pode ser enviado neste estado.' });
-    }
+    if (withdrawal.payment_method === 'usdttrc20') {
+      if (withdrawal.status === 'processing' && withdrawal.apirone_payment_id) {
+        await client.query('ROLLBACK');
+        return res.status(202).json({
+          ok: true,
+          status: 'processing',
+          paymentId: withdrawal.apirone_payment_id,
+          txid: withdrawal.usdt_txid,
+          message: 'A transferência já foi submetida à Apirone. Não será repetida.'
+        });
+      }
 
-    if (!withdrawal.paypal_email) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'Este pedido não tem e-mail PayPal.' });
-    }
+      if (withdrawal.status !== 'pending') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          error: 'Este pedido não está pendente. Verifica o estado antes de qualquer nova tentativa.',
+          status: withdrawal.status
+        });
+      }
 
-    if (withdrawal.status === 'pending') {
-      const senderBatchId = `CAHS-${withdrawal.id}-${randomBytes(10).toString('hex')}`;
-      const requestId = `CAHS-${withdrawal.id}-${randomBytes(10).toString('hex')}`;
+      const updated = await client.query(`
+        UPDATE cahs_withdrawals
+        SET status = 'processing', payment_error = NULL
+        WHERE id = $1
+        RETURNING *
+      `, [withdrawal.id]);
 
-      const updated = await client.query(
-        `UPDATE cahs_withdrawals
-         SET status = 'processing',
-             paypal_sender_batch_id = $1,
-             paypal_request_id = $2
-         WHERE id = $3
-         RETURNING *`,
-        [senderBatchId, requestId, withdrawal.id]
-      );
       withdrawal = updated.rows[0];
-    }
+      sendUsdt = true;
 
-    await client.query('COMMIT');
+      await client.query(
+        `INSERT INTO cahs_audit_logs (actor_id, action, details)
+         VALUES ($1, 'apirone_payout_prepared', $2::jsonb)`,
+        [req.user.id, JSON.stringify({ withdrawalId: withdrawal.id })]
+      );
+
+      await client.query('COMMIT');
+    } else if (withdrawal.payment_method !== 'paypal') {
+      if (withdrawal.status !== 'pending') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'Este pedido já foi processado.' });
+      }
+
+      await client.query(
+        "UPDATE cahs_withdrawals SET status = 'approved' WHERE id = $1",
+        [withdrawal.id]
+      );
+
+      await client.query(
+        `INSERT INTO cahs_audit_logs (actor_id, action, details)
+         VALUES ($1, 'withdrawal_approved', $2::jsonb)`,
+        [req.user.id, JSON.stringify({ withdrawalId: withdrawal.id, manualPayment: true })]
+      );
+
+      await client.query('COMMIT');
+      return res.json({
+        ok: true,
+        status: 'approved',
+        message: 'Pedido aprovado. O pagamento continua manual.'
+      });
+    } else {
+      if (!['pending', 'processing'].includes(withdrawal.status)) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'Este pedido não pode ser enviado neste estado.' });
+      }
+
+      if (!withdrawal.paypal_email) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'Este pedido não tem e-mail PayPal.' });
+      }
+
+      if (withdrawal.status === 'pending') {
+        const senderBatchId = `CAHS-${withdrawal.id}-${randomBytes(10).toString('hex')}`;
+        const requestId = `CAHS-${withdrawal.id}-${randomBytes(10).toString('hex')}`;
+
+        const updated = await client.query(
+          `UPDATE cahs_withdrawals
+           SET status = 'processing',
+               paypal_sender_batch_id = $1,
+               paypal_request_id = $2
+           WHERE id = $3
+           RETURNING *`,
+          [senderBatchId, requestId, withdrawal.id]
+        );
+
+        withdrawal = updated.rows[0];
+      }
+
+      await client.query('COMMIT');
+    }
   } catch (error) {
     await client.query('ROLLBACK');
-    console.error('Prepare PayPal payout:', error);
-    return res.status(500).json({ error: 'Não foi possível preparar o pagamento PayPal.' });
+    console.error('Prepare payout:', error);
+    return res.status(500).json({ error: 'Não foi possível preparar o pagamento.' });
   } finally {
     client.release();
   }
 
+  if (sendUsdt) {
+    try {
+      const result = await apironeTransfer(withdrawal);
+
+      const status = 'processing';
+
+      await pool.query(`
+        UPDATE cahs_withdrawals
+        SET apirone_payment_id = $1,
+            usdt_txid = COALESCE($2, usdt_txid),
+            status = $3,
+            paid_at = CASE WHEN $3 = 'paid' THEN NOW() ELSE paid_at END,
+            payment_error = NULL
+        WHERE id = $4
+      `, [result.paymentId, result.txid, status, withdrawal.id]);
+
+      await pool.query(
+        `INSERT INTO cahs_audit_logs (actor_id, action, details)
+         VALUES ($1, 'apirone_payout_submitted', $2::jsonb)`,
+        [req.user.id, JSON.stringify({
+          withdrawalId: withdrawal.id,
+          paymentId: result.paymentId,
+          txid: result.txid
+        })]
+      );
+
+      return res.status(status === 'paid' ? 200 : 202).json({
+        ok: true,
+        status,
+        paymentId: result.paymentId,
+        txid: result.txid,
+        message: 'Transferência submetida à Apirone. Aguarda a confirmação da rede.'
+      });
+    } catch (error) {
+      console.error('Apirone payout:', error);
+
+      if (error.beforeTransfer) {
+        await pool.query(`
+          UPDATE cahs_withdrawals
+          SET status = 'pending', payment_error = $1
+          WHERE id = $2 AND status = 'processing'
+            AND apirone_payment_id IS NULL
+        `, [error.message, withdrawal.id]);
+
+        return res.status(502).json({
+          ok: false,
+          status: 'pending',
+          error: error.message,
+          message: 'A estimativa falhou antes do envio. O pedido voltou a pendente.'
+        });
+      }
+
+      await pool.query(
+        'UPDATE cahs_withdrawals SET payment_error = $1 WHERE id = $2',
+        [error.message, withdrawal.id]
+      );
+
+      return res.status(202).json({
+        ok: true,
+        status: 'processing',
+        message: 'Não foi possível confirmar a resposta da Apirone. O pedido permanece em processamento. Não voltes a aprovar nem repitas o envio.'
+      });
+    }
+  }
+
   try {
     const result = await updatePaypalWithdrawal(withdrawal);
+
     await pool.query(
       `INSERT INTO cahs_audit_logs (actor_id, action, details)
        VALUES ($1, 'paypal_payout_checked', $2::jsonb)`,
-      [req.user.id, JSON.stringify({ withdrawalId: withdrawal.id, status: result.status, paypalStatus: result.paypalStatus })]
+      [req.user.id, JSON.stringify({
+        withdrawalId: withdrawal.id,
+        status: result.status,
+        paypalStatus: result.paypalStatus
+      })]
     );
 
     return res.status(result.status === 'paid' ? 200 : 202).json({
@@ -795,7 +1054,6 @@ app.post('/api/owner/withdrawals/:id/approve', requireAuth, requireOwner, async 
     });
   } catch (error) {
     console.error('PayPal payout:', error);
-    // Mantém processing e os mesmos identificadores para uma reconciliação segura.
     return res.status(202).json({
       ok: true,
       status: 'processing',
@@ -804,6 +1062,183 @@ app.post('/api/owner/withdrawals/:id/approve', requireAuth, requireOwner, async 
   }
 });
 
+
+
+app.post('/api/owner/withdrawals/:id/check-apirone', requireAuth, requireOwner, async (req, res) => {
+  try {
+    const found = await pool.query(
+      `SELECT id, status, payment_method, apirone_payment_id,
+              usdt_txid, destination, payout_amount_usd
+       FROM cahs_withdrawals WHERE id = $1`,
+      [req.params.id]
+    );
+
+    if (!found.rows.length) {
+      return res.status(404).json({ error: 'Levantamento não encontrado.' });
+    }
+
+    const w = found.rows[0];
+
+    if (w.payment_method !== 'usdttrc20' || !w.apirone_payment_id) {
+      return res.status(409).json({ error: 'Este levantamento não tem pagamento Apirone associado.' });
+    }
+
+    if (w.status === 'paid') {
+      return res.json({ ok: true, status: 'paid', txid: w.usdt_txid });
+    }
+
+    if (w.status !== 'processing') {
+      return res.status(409).json({
+        error: 'Este levantamento ainda não está em processamento na Apirone.'
+      });
+    }
+
+    const account = process.env.APIRONE_ACCOUNT_ID;
+    const token = await apironeAccessToken();
+
+    const url = new URL(
+      `https://apirone.com/api/v2/accounts/${encodeURIComponent(account)}/history`
+    );
+    url.searchParams.set('currency', 'usdt@trx');
+    url.searchParams.set('limit', '100');
+    url.searchParams.set('offset', '0');
+
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(20000)
+    });
+
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      return res.status(502).json({
+        error: data.message || 'Não foi possível consultar o histórico Apirone.'
+      });
+    }
+
+    const item = (data.items || []).find(
+      entry => String(entry.id) === String(w.apirone_payment_id)
+    );
+
+    if (!item) {
+      return res.status(202).json({
+        ok: true,
+        status: 'processing',
+        message: 'Pagamento ainda não encontrado no histórico Apirone.'
+      });
+    }
+
+    if (item.type !== 'payment') {
+      return res.status(409).json({
+        ok: false,
+        status: 'processing',
+        message: 'O registo encontrado não é um pagamento de saída.'
+      });
+    }
+
+    const detailUrl = new URL(
+      `https://apirone.com/api/v2/accounts/${encodeURIComponent(account)}/history/${encodeURIComponent(w.apirone_payment_id)}`
+    );
+
+    const detailResponse = await fetch(detailUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(20000)
+    });
+
+    const detail = await detailResponse.json().catch(() => ({}));
+
+    if (!detailResponse.ok) {
+      return res.status(502).json({
+        error: detail.message || 'Não foi possível validar os detalhes do pagamento Apirone.'
+      });
+    }
+
+    const destinations = Array.isArray(detail.destinations)
+      ? detail.destinations
+      : [];
+    const destination = destinations.length === 1 ? destinations[0] : null;
+
+    if (
+      detail.type !== 'payment' ||
+      detail.currency !== 'usdt@trx' ||
+      !destination ||
+      destination.address !== w.destination ||
+      !Number.isFinite(Number(destination.amount)) ||
+      Number(destination.amount) <= 0 ||
+      !Number.isFinite(Number(w.payout_amount_usd)) ||
+      Math.abs(
+        Number(destination.amount) - Number(w.payout_amount_usd)
+      ) > 0.0000005
+    ) {
+      return res.status(409).json({
+        ok: false,
+        status: 'processing',
+        message: 'Os detalhes do pagamento não correspondem à carteira ou ao montante válido deste levantamento.'
+      });
+    }
+
+    const firstTx = Array.isArray(detail.txs) ? detail.txs[0] : null;
+    const txid = typeof firstTx === 'string'
+      ? firstTx
+      : (firstTx?.txid || firstTx?.hash || w.usdt_txid);
+
+    if (item.is_confirmed !== true) {
+      if (txid && txid !== w.usdt_txid) {
+        await pool.query(
+          `UPDATE cahs_withdrawals
+           SET usdt_txid = $1
+           WHERE id = $2 AND status = 'processing'`,
+          [txid, w.id]
+        );
+      }
+
+      return res.status(202).json({
+        ok: true,
+        status: 'processing',
+        txid,
+        message: 'A transação ainda aguarda confirmação da rede.'
+      });
+    }
+
+    const updated = await pool.query(`
+      UPDATE cahs_withdrawals
+      SET status = 'paid',
+          usdt_txid = COALESCE($1, usdt_txid),
+          paid_at = NOW(),
+          payment_error = NULL
+      WHERE id = $2 AND status = 'processing'
+      RETURNING id
+    `, [txid, w.id]);
+
+    if (!updated.rowCount) {
+      return res.status(409).json({
+        error: 'O estado do levantamento mudou. Atualiza o painel e verifica novamente.'
+      });
+    }
+
+    await pool.query(
+      `INSERT INTO cahs_audit_logs (actor_id, action, details)
+       VALUES ($1, 'apirone_payout_confirmed', $2::jsonb)`,
+      [req.user.id, JSON.stringify({
+        withdrawalId: w.id,
+        paymentId: w.apirone_payment_id,
+        txid
+      })]
+    );
+
+    return res.json({
+      ok: true,
+      status: 'paid',
+      txid,
+      message: 'Apirone confirmou a transferência na rede.'
+    });
+  } catch (error) {
+    console.error('Apirone confirmation:', error);
+    return res.status(502).json({
+      error: 'Falha ao verificar a confirmação Apirone.'
+    });
+  }
+});
 
 app.post('/api/owner/withdrawals/:id/mark-usdt-paid', requireAuth, requireOwner, async (req, res) => {
   const txid = String(req.body.txid || '').trim();
@@ -815,7 +1250,7 @@ app.post('/api/owner/withdrawals/:id/mark-usdt-paid', requireAuth, requireOwner,
   try {
     await client.query('BEGIN');
     const found = await client.query(
-      'SELECT id, status, payment_method FROM cahs_withdrawals WHERE id = $1 FOR UPDATE',
+      'SELECT id, status, payment_method, apirone_payment_id FROM cahs_withdrawals WHERE id = $1 FOR UPDATE',
       [req.params.id]
     );
 
@@ -825,7 +1260,7 @@ app.post('/api/owner/withdrawals/:id/mark-usdt-paid', requireAuth, requireOwner,
     }
 
     const w = found.rows[0];
-    if (w.payment_method !== 'usdttrc20' || w.status !== 'approved') {
+    if (w.payment_method !== 'usdttrc20' || w.status !== 'approved' || w.apirone_payment_id) {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Só é possível marcar como pago um pedido USDT aprovado.' });
     }

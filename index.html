@@ -1377,7 +1377,9 @@
         wEl.innerHTML = db.withdrawals.map(w => {
           const labels = {
             pending: 'Pendente',
-            processing: 'A processar no PayPal',
+            processing: w.paymentMethod === 'usdttrc20'
+              ? 'A processar na Apirone'
+              : 'A processar no PayPal',
             paid: 'Pago',
             failed: 'Falha no PayPal — verificar',
             approved: 'Aprovado — aguarda envio',

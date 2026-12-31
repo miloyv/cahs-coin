@@ -645,6 +645,59 @@ app.get('/api/owner/paypal-oauth-check', requireAuth, requireOwner, async (req, 
   }
 });
 
+app.get('/api/owner/apirone-account-check', requireAuth, requireOwner, async (req, res) => {
+  try {
+    const account = process.env.APIRONE_ACCOUNT_ID;
+    if (!account) {
+      return res.status(500).json({ ok: false, error: 'Conta Apirone não configurada.' });
+    }
+
+    const token = await apironeAccessToken();
+    const url = new URL(
+      `https://apirone.com/api/v2/accounts/${encodeURIComponent(account)}`
+    );
+    url.searchParams.set('currency', 'usdt@trx');
+
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(20000)
+    });
+
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      console.error('Apirone account check:', response.status, data);
+      return res.status(502).json({
+        ok: false,
+        error: data.message || `Apirone respondeu HTTP ${response.status}.`
+      });
+    }
+
+    const info = Array.isArray(data.info)
+      ? data.info.find(item => item.currency === 'usdt@trx')
+      : null;
+
+    return res.json({
+      ok: true,
+      currencyFound: Boolean(info),
+      currency: info?.currency || null,
+      units: info?.units || null,
+      fee: info?.fee || null,
+      processingFeePolicy: info?.['processing-fee-policy'] || null,
+      destinationsConfigured: Array.isArray(info?.destinations)
+        && info.destinations.length > 0,
+      destinationRulesConfigured: Array.isArray(info?.destination_rules)
+        && info.destination_rules.length > 0
+    });
+  } catch (error) {
+    console.error('Apirone account check:', error.message);
+    return res.status(502).json({
+      ok: false,
+      error: 'Falha ao consultar a configuração da conta Apirone.'
+    });
+  }
+});
+
 app.get('/api/owner/dashboard', requireAuth, requireOwner, async (req, res) => {
   try {
     const [overview, users, withdrawals, ranking, self, rates] = await Promise.all([

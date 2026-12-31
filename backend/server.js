@@ -1445,6 +1445,81 @@ app.post('/api/owner/rates', requireAuth, requireOwner, async (req, res) => {
 });
 
 
+
+app.get('/api/owner/apirone-estimate-check/:id', requireAuth, requireOwner, async (req, res) => {
+  try {
+    const found = await pool.query(
+      `SELECT id, status, payment_method, destination, payout_amount_usd
+       FROM cahs_withdrawals WHERE id = $1`,
+      [req.params.id]
+    );
+
+    if (!found.rows.length) {
+      return res.status(404).json({ ok: false, error: 'Levantamento não encontrado.' });
+    }
+
+    const w = found.rows[0];
+
+    if (w.status !== 'pending' || w.payment_method !== 'usdttrc20') {
+      return res.status(409).json({
+        ok: false,
+        error: 'O teste só aceita levantamentos USDT pendentes.'
+      });
+    }
+
+    const account = process.env.APIRONE_ACCOUNT_ID;
+    if (!account) {
+      return res.status(500).json({ ok: false, error: 'Conta Apirone não configurada.' });
+    }
+
+    const address = String(w.destination || '').trim();
+    const amount = Number(w.payout_amount_usd);
+
+    if (!/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address) ||
+        !Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({ ok: false, error: 'Carteira ou montante inválido.' });
+    }
+
+    const token = await apironeAccessToken();
+    const url = new URL(
+      `https://apirone.com/api/v2/accounts/${encodeURIComponent(account)}/transfer`
+    );
+
+    url.search = new URLSearchParams({
+      currency: 'usdt@trx',
+      destinations: `${address}:${amount.toFixed(6)}`,
+      fee: 'normal',
+      'subtract-fee-from-amount': 'false'
+    }).toString();
+
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(20000)
+    });
+
+    const data = await response.json().catch(() => ({}));
+
+    console.log('Apirone estimate-only test:', {
+      withdrawalId: w.id,
+      httpStatus: response.status,
+      response: data
+    });
+
+    return res.status(response.ok ? 200 : 502).json({
+      ok: response.ok,
+      httpStatus: response.status,
+      result: data
+    });
+  } catch (error) {
+    console.error('Apirone estimate-only test:', error.message);
+    return res.status(502).json({
+      ok: false,
+      error: error.message || 'Falha no teste de estimativa.'
+    });
+  }
+});
+
 app.use((req, res) => res.status(404).json({ error: 'Rota não encontrada.' }));
 
 setupDatabase()

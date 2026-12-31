@@ -762,6 +762,10 @@ async function apironeTransfer(withdrawal) {
   const estimate = await estimateResponse.json().catch(() => ({}));
 
   if (!estimateResponse.ok) {
+    console.error('Apirone estimate diagnostic:', {
+      httpStatus: estimateResponse.status,
+      response: estimate
+    });
     const error = new Error(
       estimate.message || `Falha na estimativa Apirone (HTTP ${estimateResponse.status}).`
     );
